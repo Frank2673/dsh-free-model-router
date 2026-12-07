@@ -10,13 +10,15 @@
  *     恰好 1 条 deepseek-web 路由且 currentId 指向它。
  *
  * 额外守住：状态目录必须是 <DSH_HOME>/free-model-router，不能复用基座 web-login/；
- * saveRoutes 必须原子落盘（目录不存在会建、写完无 .tmp 残留）。
+ * saveRoutes 必须原子落盘（目录不存在会建、写完无 .tmp 残留、真的走 rename 而不是直写目标）。
+ * 不可变更新：selectRoute / toggleRoute 对**合法** id 也必须返回新对象、入参深比较不变。
  *
  * 测试隔离：本文件自己钉住临时 DSH_HOME，单独 node tests/xxx.mjs 直接跑也不污染真实目录。
  * 用法: node tests/check-router-routes.mjs
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fsDefault, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -174,10 +176,53 @@ try {
     assert.deepEqual(state, before)
   })
 
+  // 合法 id 的路径同样不许就地改入参（原用例只在非法 id 时断言过）
+  test('#3 selectRoute 合法 id：currentId 真被改写，且入参深比较不变（不可变更新）', () => {
+    const def = m.defaultRoutesState()
+    const state = { currentId: null, routes: def.routes }
+    const before = structuredClone(state)
+    const selected = m.selectRoute(state, 'deepseek-web')
+    assert.equal(selected.currentId, 'deepseek-web', 'selectRoute 必须把 currentId 改成选中的 id')
+    assert.notEqual(selected, state, '必须返回新对象')
+    assert.deepEqual(state, before, 'selectRoute 合法 id 也不许就地改入参')
+  })
+
+  // currentId 指向不存在的路由时必须返回 null（不是 undefined）
+  test('#1 currentRoute 指向不存在的 id 时返回 null', () => {
+    const def = m.defaultRoutesState()
+    const ghost = { currentId: 'ghost', routes: def.routes }
+    assert.equal(m.currentRoute(ghost), null, 'currentId 指向不存在的路由必须返回 null')
+  })
+
+  // ── 原子写：必须真的走 rename(tmp → target)，不能直写目标文件 ──────────
+  test('#2 原子写：saveRoutes 真的走 rename(tmp → target)，不是直写目标文件', () => {
+    const originalRename = fsDefault.renameSync
+    const calls = []
+    fsDefault.renameSync = (from, to) => {
+      calls.push([String(from), String(to)])
+      return originalRename(from, to)
+    }
+    syncBuiltinESMExports()
+    try {
+      m.saveRoutes(m.defaultRoutesState())
+    } finally {
+      fsDefault.renameSync = originalRename
+      syncBuiltinESMExports()
+    }
+    assert.equal(calls.length, 1, `saveRoutes 必须调用一次 renameSync，实际 ${calls.length} 次`)
+    assert.equal(calls[0][0], m.routesFile() + '.tmp', 'rename 的源必须是同目录 .tmp')
+    assert.equal(calls[0][1], m.routesFile(), 'rename 的目标必须是 routes.json')
+  })
+
   // ── 坏 JSON / 非对象输入兜底（放在最后：会真的写坏 routes.json）──────
   test('#1 坏 JSON / 非对象输入不崩：loadRoutes 返回缺省状态', () => {
     assert.deepEqual(m.normalizeRoutesState(null), m.defaultRoutesState())
     assert.deepEqual(m.normalizeRoutesState('garbage'), m.defaultRoutesState())
+    // routes 字段不是数组（对象但结构坏）同样要回落缺省，不能变成空表
+    assert.deepEqual(
+      m.normalizeRoutesState({ currentId: 'x', routes: 'not-an-array' }),
+      m.defaultRoutesState(),
+    )
     mkdirSync(m.routerDir(), { recursive: true })
     writeFileSync(m.routesFile(), '{not json', 'utf8')
     assert.deepEqual(m.loadRoutes(), m.defaultRoutesState())
