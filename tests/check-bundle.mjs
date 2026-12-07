@@ -1333,6 +1333,31 @@ const checks = {
     /\btransportHeartbeatSnapshot\b/.test(host) &&
     /\.heartbeat\b/.test(client),
 
+  // ── P0 Task 4：路由 API + CC Switch 面板 ────────────────────────────────
+  //
+  // 判据必须**精确**：插件 id 本身就叫 dsh-free-model-router，产物里到处是这个词，
+  // 用它做判据等于什么都没判（第一版 brief 就写了这个弱判据，这里改成路径/函数名）。
+  '路由 API 前缀进了 host 产物（/free-model-router/api）':
+    /\/free-model-router\/api/.test(host),
+
+  '路由 API 注册函数进了 host 产物（registerRouterApi）':
+    /\bregisterRouterApi\b/.test(host),
+
+  '注册给 DSH 的是 ProviderAdapter wrapper（wrapDeepSeekAdapter）':
+    /\bwrapDeepSeekAdapter\b/.test(host),
+
+  'wrapper 补齐了宿主会无条件调用的 imageRequestTarget':
+    /\bimageRequestTarget\b/.test(host),
+
+  '路由面板 API 前缀进了 client 产物':
+    /\/free-model-router\/api/.test(client),
+
+  '路由面板自己的样式表进了 client 产物（不依赖基座样式已注入）':
+    /dsh-free-model-router-styles/.test(client),
+
+  '路由面板标题进了 client 产物（设置页里能看到）':
+    /免费模型路由/.test(client),
+
 }
 
 let failed = 0

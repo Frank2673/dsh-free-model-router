@@ -15,6 +15,9 @@ deepseek-auth.json
 # 开发副本（scripts/make-dev-copy.mjs 生成）
 dsh-deepseek-web-login-*/
 
+# 临时调试脚本（本机禁止删除文件，用改名代替 ⇒ 统一挪进 .tmp/）
+.tmp/
+
 # 编辑器 / 系统
 .vscode/
 .idea/

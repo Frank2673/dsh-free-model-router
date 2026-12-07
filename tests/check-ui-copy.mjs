@@ -25,6 +25,9 @@ const COOKIES = readFileSync(join(ROOT, 'src/cookies.ts'), 'utf8')
 // 于是 transport.ts 里一处 `**系统代理**` 一直漏着（界面把它原样显示成带星号）。
 const TRANSPORT = readFileSync(join(ROOT, 'src/transport.ts'), 'utf8')
 const CONTEXT_FEED = readFileSync(join(ROOT, 'src/context-feed.ts'), 'utf8')
+// P0 Task 4：路由面板是**独立**的 client 模块（src/client/router-panel.ts），
+// 不在 src/client/index.ts 里 ⇒ 不加进扫描清单，它的文案就逃过了这条检查。
+const ROUTER_PANEL = readFileSync(join(ROOT, 'src/client/router-panel.ts'), 'utf8')
 
 let passed = 0
 let failed = 0
@@ -59,6 +62,15 @@ test('界面文案里没有 markdown 星号（会被原样显示成 **xxx**）',
 test('cookies 的说明文案同样没有 markdown 星号', () => {
   const hits = markdownAsteriskLines(COOKIES)
   assert.deepEqual(hits.map(([n]) => n), [])
+})
+
+test('路由面板（独立 client 模块）的文案也没有 markdown 星号', () => {
+  const hits = markdownAsteriskLines(ROUTER_PANEL)
+  assert.deepEqual(
+    hits.map(([n, line]) => `${n}: ${line.trim().slice(0, 60)}`),
+    [],
+    '界面是纯文本，`**xxx**` 会原样显示',
+  )
 })
 
 test('host 侧的面板文案也没有 markdown 星号（0.1.66 补上这半边）', () => {

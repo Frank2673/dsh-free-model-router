@@ -14,6 +14,8 @@ import {
 } from '../file-picker.ts'
 import { describeCookieLife } from '../cookies.ts'
 import { accountsSignature, shouldSyncAccounts } from '../account-sync.ts'
+// 免费模型路由面板（CC Switch 式）：独立模块，见 src/client/router-panel.ts。
+import { RouterPanel } from './router-panel.ts'
 type ClientContext = {
   slots: any
   effect: any
@@ -3673,4 +3675,19 @@ export function apply(ctx: ClientContext): void {
     'deepseek-web-login: settings page',
   )
 
+  // 免费模型路由（CC Switch 式）：**独立** section、独立面板模块（src/client/router-panel.ts）。
+  //
+  // ⚠️ 三件事不能省：
+  //  1. 必须包在 ctx.effect 里 —— 注册是副作用，热重载/卸载时靠 effect 的 disposer 回收；
+  //  2. 必须经 ctx.slots.inject('settings.section', ...) —— 直接 register 不会挂到设置页；
+  //  3. order 与基座错开（46 → 47），否则两个 section 的先后顺序不确定。
+  ctx.effect(
+    () =>
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register({ name: 'settings.section', id: 'free-model-router', order: 47, label: () => '免费模型路由' }, () =>
+          createElement(RouterPanel),
+        ),
+      ),
+    'free-model-router: settings page',
+  )
 }

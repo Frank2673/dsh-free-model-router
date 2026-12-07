@@ -14,6 +14,14 @@ import { createRequire } from 'node:module'
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { PROVIDER, createAdapter, describeAuth, MODEL_SPECS, type AdapterConfig } from './adapter.ts'
+// 路由层抽象（Task 2 产出）：把基座适配器包成 ProviderAdapter 再注册给 ctx.llm。
+// 之前注册的是基座原始 adapter，wrapper 在产品里是死代码；Task 4 起真正挂载。
+import { wrapDeepSeekAdapter } from './provider-adapter.ts'
+// 请求体读取 / JSON 响应（Task 4 抽出）：src/router-api.ts 也用同一套语义，
+// 放在独立模块是为了不让 router-api.ts 反向 import 本文件形成循环依赖。
+import { BodyError, readJsonBody, sendJson } from './http-body.ts'
+// 路由 API（CC Switch 式路由管理的 host 侧）：独立前缀 /free-model-router/api。
+import { registerRouterApi } from './router-api.ts'
 import {
   createRequestGate,
   readGateSettings,
@@ -185,90 +193,16 @@ function normalizeLogger(logger: any): Logger {
 }
 
 /**
- * 读取并解析 JSON 请求体。
+ * 请求体读取与 JSON 响应的实现搬到了 src/http-body.ts（Task 4）。
  *
- * ⚠️ 审计 F16 修的三件事：
- *  - **生命周期**：客户端只触发 `close`/`aborted`（不发 `end`/`error`）时，旧实现会**永不结算**，
- *    那个 Promise 连同它的监听器一起挂着；现在把 close/aborted 也当"结束"，并且**每种结局都清监听**。
- *  - **应用层超时**：慢速上传没有 deadline，一个连接可以永远占着；现在 10 秒截止。
- *  - **结构化错误**：超限旧实现是 `destroy()` 后 resolve(undefined)，调用方只能报"缺少 payload"，
- *    客户端更可能只看到断连。现在抛带状态码的 BodyError，由 handler 统一回 413/400/408。
+ * 为什么要搬：路由 API（src/router-api.ts）也要用同一套"读 JSON 体 + 回 JSON + 结构化错误"
+ * 的语义，如果留在本文件，router-api.ts 就得 import './index.ts'，而本文件又要 import
+ * router-api.ts ⇒ 循环依赖（ESM 下初始化顺序不可靠）。
+ *
+ * 这里继续 re-export BodyError / readJsonBody：外部用例（tests/check-round2.mjs）
+ * 是从 '../src/index.ts' 取这两个符号的，搬走实现不能顺手改它们的导入路径。
  */
-export class BodyError extends Error {
-  status: number
-  constructor(status: number, message: string) {
-    super(message)
-    this.status = status
-  }
-}
-
-export async function readJsonBody(req: any, limitBytes = 256 * 1024): Promise<any> {
-  return await new Promise((resolve, reject) => {
-    let size = 0
-    let settled = false
-    const chunks: Buffer[] = []
-    const cleanup = () => {
-      clearTimeout(timer)
-      req.off('data', onData)
-      req.off('end', onEnd)
-      req.off('error', onError)
-      req.off('aborted', onAborted)
-      req.off('close', onClose)
-    }
-    const done = (error?: Error, value?: unknown) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      if (error) {
-        // 主动把剩余请求体丢掉，避免连接卡在"客户端还在写、我们已不读"的状态
-        try {
-          req.resume?.()
-        } catch {}
-        reject(error)
-      } else {
-        resolve(value)
-      }
-    }
-    const onData = (chunk: Buffer | string) => {
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      size += bytes.byteLength
-      if (size > limitBytes) {
-        done(new BodyError(413, `请求体过大（上限 ${Math.floor(limitBytes / 1024)} KiB）`))
-        return
-      }
-      chunks.push(bytes)
-    }
-    const onEnd = () => {
-      if (chunks.length === 0) {
-        done(undefined, {})
-        return
-      }
-      try {
-        done(undefined, JSON.parse(Buffer.concat(chunks).toString('utf8')))
-      } catch {
-        done(new BodyError(400, '请求体不是合法 JSON'))
-      }
-    }
-    const onError = () => done(new BodyError(400, '读取请求体失败'))
-    const onAborted = () => done(new BodyError(400, '请求已中止'))
-    const onClose = () => {
-      // `close` 在正常结束之后也会触发 —— 只有"还没收完就关了"才算中止
-      if (!req.complete) onAborted()
-    }
-    const timer = setTimeout(() => done(new BodyError(408, '读取请求体超时')), 10_000)
-    req.on('data', onData)
-    req.on('end', onEnd)
-    req.on('error', onError)
-    req.on('aborted', onAborted)
-    req.on('close', onClose)
-  })
-}
-
-function sendJson(res: any, status: number, payload: unknown): void {
-  const text = JSON.stringify(payload)
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-  res.end(text)
-}
+export { BodyError, readJsonBody } from './http-body.ts'
 
 /** `/accounts/refresh` 的互斥：手动刷新是串行探活，狂点按钮不该叠起来打。 */
 let accountsRefreshInFlight = false
@@ -927,8 +861,18 @@ export function apply(ctx: any, config: Config = {}): void {
   })
 
   // 1) LLM 适配器：registerAdapter 内部走 ctx.effect（traceable 代理把副作用绑到本 fiber）
-  ctx.llm.registerAdapter([PROVIDER], adapter)
+  //
+  // ⚠️ 注册的是 **wrapper**（ProviderAdapter），不是基座原始 adapter：
+  //  Task 2 抽出的抽象层此前在产品里是死代码（没有任何生产代码 import 它）。
+  //  注册 wrapper 之后，路由层（RouteManager / 未来的多 provider 切换）才有统一的挂载点。
+  //  wrapper 必须提供 registry 会无条件下调的 imageRequestTarget —— 缺了它，
+  //  图片请求路径会从"隐患未触发"变成显式的 `adapter.imageRequestTarget is not a function`
+  //  （与 imageRequestPricing 同类的坑，基座已在注释里记过前者的代价）。
+  ctx.llm.registerAdapter([PROVIDER], wrapDeepSeekAdapter(adapter))
   logger.info?.(`deepseek-web: 已注册 provider "${PROVIDER}"（模型：${MODEL_SPECS.map((spec) => spec.id).join(', ')}）`)
+
+  // 2) 路由 API（CC Switch 式路由管理）：独立前缀，与上面的基座 API 不冲突
+  registerRouterApi(ctx)
 
   // 2) host API
   ctx.effect(
