@@ -60,17 +60,30 @@ async function runAll() {
 function makeCtx() {
   const registered = []
   const disposers = []
+  const effectCalls = []
+  // effectDepth：effect 回调**执行期间**为 >0。
+  // register 记录自己被登记时的 depth ⇒ 能证明「注册确实发生在 effect 回调里」，
+  // 而不是「代码里恰好有 ctx.effect 这个词」。
+  let effectDepth = 0
   return {
     registered,
     disposers,
-    effect(fn) {
-      const disposer = fn()
+    effectCalls,
+    effect(fn, label) {
+      effectCalls.push({ label: String(label ?? '') })
+      effectDepth += 1
+      let disposer
+      try {
+        disposer = fn()
+      } finally {
+        effectDepth -= 1
+      }
       if (typeof disposer === 'function') disposers.push(disposer)
       return disposer
     },
     webServer: {
       register(route) {
-        registered.push(route)
+        registered.push({ ...route, effectDepth })
         return () => {}
       },
     },
@@ -126,6 +139,21 @@ try {
     assert.equal(route.kind, 'prefix')
     assert.equal(route.path, '/free-model-router/api')
     assert.equal(typeof route.handler, 'function', '必须提供 handler')
+  })
+
+  // ⚠️ 这条不能省：注册是**可回滚的副作用**（webServer.register 返回的 disposer 负责摘路由）。
+  //    不挂 ctx.effect，插件卸载/热重载后就会留下僵尸路由（路由表里还有，handler 却没人管）。
+  //    断言用 effectDepth（register 被调用时的 effect 嵌套深度），
+  //    而不是「代码里出现过 ctx.effect」——后者对"注册在 effect 外面"完全瞎。
+  test('路由注册发生在 ctx.effect 回调内（否则卸载会留僵尸路由）', () => {
+    assert.ok(ctx.effectCalls.length >= 1, '必须调用 ctx.effect')
+    assert.ok(
+      ctx.effectCalls.some((c) => c.label.includes('free-model-router')),
+      'effect 必须带可辨识的标签（便于排查/卸载时定位）',
+    )
+    const route = ctx.registered[0]
+    assert.equal(route.effectDepth, 1, 'webServer.register 必须在 ctx.effect 回调里被调用')
+    assert.equal(ctx.disposers.length, 1, 'effect 回调必须返回 disposer（webServer.register 的返回值）')
   })
 
   const handler = ctx.registered[0].handler

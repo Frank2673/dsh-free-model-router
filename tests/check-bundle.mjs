@@ -1335,10 +1335,13 @@ const checks = {
 
   // ── P0 Task 4：路由 API + CC Switch 面板 ────────────────────────────────
   //
-  // 判据必须**精确**：插件 id 本身就叫 dsh-free-model-router，产物里到处是这个词，
-  // 用它做判据等于什么都没判（第一版 brief 就写了这个弱判据，这里改成路径/函数名）。
-  '路由 API 前缀进了 host 产物（/free-model-router/api）':
-    /\/free-model-router\/api/.test(host),
+  // 判据必须**精确且带边界**，两条理由：
+  //  ① 插件 id 本身就叫 dsh-free-model-router，产物里到处是这个词 —— 用它判等于没判；
+  //  ② 只写 `includes('/free-model-router/api')` 也不够：把它换成 `/free-model-router/apiGone`
+  //     仍然命中 ⇒ 变异"产物里悄悄改坏"不会被发现。负向先行断言（后面不能再跟字母/数字/
+  //     连字符）才是有边界的写法。
+  '路由 API 前缀进了 host 产物（/free-model-router/api，且后面不跟别的字符）':
+    /\/free-model-router\/api(?![A-Za-z0-9_-])/.test(host),
 
   '路由 API 注册函数进了 host 产物（registerRouterApi）':
     /\bregisterRouterApi\b/.test(host),
@@ -1346,17 +1349,21 @@ const checks = {
   '注册给 DSH 的是 ProviderAdapter wrapper（wrapDeepSeekAdapter）':
     /\bwrapDeepSeekAdapter\b/.test(host),
 
-  'wrapper 补齐了宿主会无条件调用的 imageRequestTarget':
-    /\bimageRequestTarget\b/.test(host),
+  'wrapper 补齐了宿主会无条件调用的 imageRequestTarget（方法本体在，不只是注释里提到）':
+    /\bimageRequestTarget\b/.test(host) &&
+    /\bimageRequestTarget\s*\(\s*provider\s*,\s*model\s*,\s*image\s*\)/.test(host),
 
-  '路由面板 API 前缀进了 client 产物':
-    /\/free-model-router\/api/.test(client),
+  '路由面板 API 前缀进了 client 产物（且后面不跟别的字符）':
+    /\/free-model-router\/api(?![A-Za-z0-9_-])/.test(client),
 
   '路由面板自己的样式表进了 client 产物（不依赖基座样式已注入）':
-    /dsh-free-model-router-styles/.test(client),
+    /dsh-free-model-router-styles(?![A-Za-z0-9_-])/.test(client),
 
-  '路由面板标题进了 client 产物（设置页里能看到）':
-    /免费模型路由/.test(client),
+  // 标题在产物里出现 3 次：一次在文件头注释（"把每条免费模型路由列成卡片"），
+  // 两次在真代码（面板标题 + section label）。所以边界要排除 CJK 后续字符，
+  // 只认代码里那两个（后面紧跟引号）。
+  '路由面板标题进了 client 产物（设置页里能看到；注释里的同名词不算）':
+    /免费模型路由(?![A-Za-z0-9一-鿿])/.test(client),
 
 }
 
