@@ -29,7 +29,7 @@ async function test(name, fn) {
 
 await test('宿主入口可加载，且导出约定的 name / inject / apply', async () => {
   const host = await import('../src/index.ts')
-  assert.equal(host.name, 'dsh-deepseek-web-login')
+  assert.equal(host.name, 'dsh-free-model-router')
   assert.deepEqual(host.inject, ['llm', 'webServer'])
   assert.equal(typeof host.apply, 'function')
 })

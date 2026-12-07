@@ -138,7 +138,7 @@ import {
   type ContextMode,
 } from './context-feed.ts'
 
-export const name = 'dsh-deepseek-web-login'
+export const name = 'dsh-free-model-router'
 export const inject = ['llm', 'webServer']
 
 /** 账号备份导入的大小上限 —— 与前端 `IMPORT_FILE_LIMIT_BYTES` 保持一致（实测单账号
