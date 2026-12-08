@@ -12,6 +12,7 @@
 
 | 想改什么 | 先读 |
 |---|---|
+| **新会话接手 / 想快速搞清全貌** | **`docs/DEVELOPER-HANDBOOK.md`** —— 架构、P0 现状、命令、环境坑、P1/P2 路线图，一篇读完就能开工 |
 | 任何东西 | `CHANGELOG.md` 最近几条 —— 大量设计决定的原因写在里面 |
 | 界面样式 / 主题 | `src/client/index.ts` 顶部的样式表注释（为什么用 `--dsw-alias-*`） |
 | 请求相关 | `src/gate.ts`（节流）、`src/webapi.ts`（协议）、`src/transport.ts`（传输层） |
