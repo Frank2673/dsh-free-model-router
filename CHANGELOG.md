@@ -2,6 +2,87 @@
 
 本项目大致遵循语义化版本；日期为本地时间。
 
+## Unreleased — 2026-12-08（第二个 provider：官方 DeepSeek API）
+
+用户拍板两件事：**先接官方 API**、**免费那家先做通义千问**（第二步，另起）；并明确
+「apiKey 只写代码、留到配置时再填，不进代码/日志（沿用 `maskIdentifier` 底线）」。
+本轮只做第一步：官方 API provider 落地并接进 `getHandle`，让故障转移从「就绪」变成
+「有一个真实备用 provider 可切」。
+
+### 做了什么
+
+- 新增 `src/official-api.ts`：官方 API 的 `ProviderHandle`。要点：
+  - **apiKey 只从 `<DSH_HOME>/web-login/official-api.json` 读**，与网页账号库同目录但独立文件，
+    不进 settings/credentials；缺文件/空 key 抛 `OfficialApiError(401)`（可故障转移），
+    错误文案只说「有没有配」，**绝不回显 key 或文件内容**。
+  - `fetch` 每次现取（不在模块加载时固化）——否则离线测试桩件静默失效（AGENTS.md 2.3）。
+  - 走官方原生 messages + function calling（与网页端 `serializePromptParts`/DSML 协议完全隔离）；
+    SSE 解析产出与网页端一致的事件流：text / reasoning / tool-call 分片累积 / usage / finish。
+  - 401/429/额度文案带 `status` 透传给 `router-core.isFailoverError`；网络错误 `status=0`
+    不误判为「换一家就好」。
+  - `modelInfo` 声明 `inputModalities:['text']`（官方 chat/reasoner 不支持图片）、
+    `systemPromptUpdate:'in-history'`、`toolUpdate:'in-history'`（过 harness 校验）。
+- `src/index.ts`：`routerHooks.getHandle` 现在把 `deepseek-official` 分派给官方 handle；
+  其它 provider 仍返回 `null` 回退到基座 stream。**单 provider 现状不变**，多路由才启用故障转移。
+- 新增 `tests/check-official-api.mjs`（10 项，含反向验证：注入的 fetch 真被调用、key 不进日志）。
+- `tests/check-bundle.mjs` 新增 4 条死代码守护断言，其中「getHandle 真的分派 deepseek-official」
+  已用临时探针反向验证：恒 null / 分派别人 / 换比较符 / loosen 相等四种坏实现全部返回 false。
+
+### 验证（已跑，附结果）
+
+- `node tests/check-official-api.mjs` → **10/10**；`node scripts/build.mjs` → exit 0；
+  `node tests/check-bundle.mjs` → **全部通过**（含 4 条新守护断言）；
+  `node scripts/test-offline.mjs` → **85/87**（新增用例全绿、路由相关全绿、无回归）。
+- 沙箱内两个 FAIL 仍是 `check-devtools.mjs`（内部 `execFileSync` 抓子探针输出）与
+  `check-resume-after-restart.mjs`（`spawn`），被 Windows DSH 文件沙箱的 piped stdio 捕获禁令
+  拦成「无输出」/ EPERM。已坐实（见下一段旧记录）：探针本体直跑正常、两条脱离沙箱单跑均绿、
+  全量脱离沙箱 86/86 ⇒ 环境限制，非本轮引入、非代码回归。
+
+### ⚠️ 还没做到（别误读成已可用）
+
+- **key 尚未配置**：`official-api.json` 要用户自己填，缺 key 时官方 provider 抛 401 自动落到
+  网页版 —— 所以「不填 key 也能用」UNDER 网页版，但官方 API 这条路由在填 key 前不会真出结果。
+- **端到端真机切换仍未验证**：本轮只到「有真实备用 provider + 单测/产物守护」；
+  「主 provider 401/额度耗尽 → 自动切官方 API → 上下文重置」尚缺一次真机或可信桩件的验收记录。
+- **第二步（通义千问免费网页登录态）尚未开工**：web 协议 + 登录态管理，独立大活。
+
+## Unreleased — 2026-12-08（P1 起步：故障转移核心 + 适配器接线）
+
+路由从「只能开关的骨架」往前走了一步：**故障转移核心逻辑写进源码，并接进了
+`wrapDeepSeekAdapter.prepareCall`**，不再是只存在于测试里的死代码。
+
+### 做了什么
+
+- 新增 `src/router-core.ts`：`ProviderHandle` 契约 + `createFailoverStream`，
+  按路由顺序逐个尝试，遇到额度耗尽 / 401 类错误才切下一个 provider；
+  全部耗尽明确报错，不静默轮空。核心逻辑与 storage / provider 解耦（依赖注入）。
+- `src/provider-adapter.ts`：`wrapDeepSeekAdapter(base, router?)` 新增可选 `router`
+  参数（`RouterHooks`）。**没有 router、或路由表里少于 2 条时完全透传**，单 provider
+  现状不变；多路由时把本次 `prepared.stream` 换成带故障转移的流。
+  - 每次开流现取 `router.getState()`，面板中途加路由能立刻生效。
+  - 首推 `(null, first)` 被过滤，不算「跨 provider 切换」——否则每次请求都会误清上下文。
+- `src/index.ts`：注册处注入 `routerHooks`——`getState` 走 `loadRoutes()`，
+  `onProviderSwitch` 调 `resetContextChain()` 重置链式上下文（不同供应商不能复用
+  `parent_message_id`）。
+- 新增测试：`tests/check-router-core.mjs`（14 项）、`tests/check-provider-adapter-router.mjs`（7 项，含反向验证）。
+
+### 验证（已跑，附结果）
+
+- `node tests/check-router-core.mjs` → 14/14；`node tests/check-provider-adapter-router.mjs` → 7/7；
+  `node tests/check-provider-adapter.mjs` → 10/10（透传未破坏）；`node scripts/build.mjs` → exit 0；
+  `node tests/check-bundle.mjs` → 全部通过；`node scripts/test-offline.mjs` → **86/86（脱离沙箱，REAL_EXIT=0）**。
+  沙箱内为 84/86：2 条 FAIL（`check-devtools` 内部 `execFileSync` 抓子探针输出、
+  `check-resume-after-restart` 的 `spawn`）被 Windows 上 DSH 文件沙箱的 piped stdio
+  子进程捕获禁令拦成「无输出」/ EPERM。已坐实：探针本体直接跑输出正常，两条脱离沙箱
+  单跑均绿（devtools 15/15、resume ✓），全量回归脱离沙箱 86/86 ⇒ 环境限制，非本次引入、非代码回归。
+
+### ⚠️ 还没做到（别误读成已可用）
+
+- **`routerHooks.getHandle()` 当前恒返回 `null`**——第二个 provider 还没接入。
+  所以故障转移管线已通、核心已单测覆盖，但**端到端跨供应商切换尚未验证**；
+  实际发生切换需要下一步接入官方 API provider（或其它网页 provider）。
+- `priority` 择优、真实额度数字仍是 P1 未完成项。
+
 ## 2.4.1 — 2026-11-15（风控对齐：令牌、设备身份、封禁分级）
 
 用户被封号（「由于违规次数过多，你的账户已被临时停用」），换 IP、换账号都无效。

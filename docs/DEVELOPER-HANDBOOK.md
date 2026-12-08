@@ -1,7 +1,7 @@
 # dsh-free-model-router 开发者手册
 
 > 面向：接手本项目的新会话 / 新开发者。目标：**读完这一篇就能开工**，不必重放几十轮对话。
-> 状态基线：**P0 全部完成并已提交**（HEAD `6822f5b`），P1 待启。
+> 状态基线：**P0 全部完成并已提交**（HEAD `6822f5b`）；**P1 已起步**——故障转移核心 + 适配器接线已落地并有单测，但尚未提交（工作区改动，见 §11）。
 > 写入时间：2026-12-08。事实来源：本仓库源码 + `docs/P0-ACCEPTANCE.md` + 工作区 `handoff/HANDOFF.md`（均已实读核对）。
 
 ---
@@ -11,11 +11,11 @@
 | 问题 | 答案 |
 |---|---|
 | 这是什么 | DSH 插件，在基座 `dsh-deepseek-web-login` 之上做「CC Switch 式多供应商路由管理」的骨架 |
-| 现在到哪了 | **P0 完成**：能列出 1 条路由、手动选中/启停、面板可见可点、落盘原子写、卸载可回滚；**路由还没接到真实 provider 调用，额度还没接真数字** |
+| 现在到哪了 | **P0 完成 + P1 推进**：P0 能列出路由、手动选中/启停、面板可见可点、落盘原子写、卸载可回滚；P1 故障转移核心已接进适配器，**第二个 provider（官方 DeepSeek API）已落地并接进 `getHandle`**；但**端到端真机切换未验证、额度还没接真数字、第二步通义千问未开工** |
 | 代码在哪 | `E:\AI_Project\Deepseek Harness resource\19-dsh-free-model-router`（下称 `REPO`） |
 | 工作树 | 干净（`git status --porcelain` 空），git 身份 `Frank2673 <Frank2673@users.noreply.github.com>` |
-| 怎么验证 | `node scripts/build.mjs` → `node scripts/test-offline.mjs`（期望 82/84）→ `node tests/check-bundle.mjs` |
-| 下一步做什么 | 读 §11「P1/P2 路线图」，第一件事是**让路由真正生效**（现在只是「能开关」，没接到 provider） |
+| 怎么验证 | `node scripts/build.mjs` → `node scripts/test-offline.mjs`（**沙箱内 85/87，2 条 spawn EPERM 是环境限制；脱离沙箱全绿**）→ `node tests/check-bundle.mjs` |
+| 下一步做什么 | 读 §11「P1/P2 路线图」：官方 API provider 已接好，**下一步是第二步（通义千问免费网页登录态）**，以及**端到端真机切换验证**（主 provider 401 → 自动切官方 → 上下文重置） |
 | 最详细的交接记录 | 工作区 `handoff\HANDOFF.md`（232 行，含环境坑与 Hindsight 诊断）——本手册是它的「长期版」 |
 
 **一句话架构**：DSH agent → `ctx.llm` → `wrapDeepSeekAdapter`（基座适配器包一层）→ 基座 `deepseek-web` provider；旁边挂一条**独立**的 host API `/free-model-router/api/*` 和一个设置页 section，两者都读写 `~/.dsh/free-model-router/routes.json`。
@@ -223,7 +223,7 @@ node tests/check-bundle.mjs     # 产物核对：关键改动有没有真的进 
   node tests/check-ui-copy.mjs           # 13 项
   node tests/check-bundle.mjs            # 产物核对
   ```
-- 全量 `node scripts/test-offline.mjs`：本机 **82/84**，`REAL_EXIT=1`。2 个 FAIL 是 `check-devtools.mjs` + `check-resume-after-restart.mjs`，均因 `spawn EPERM`（沙箱限制），基座未改动时同样失败 ⇒ **非回归**，「全量整体通过」不能记为已验证。
+- 全量 `node scripts/test-offline.mjs`：**86/86，`REAL_EXIT=0`（脱离沙箱）**。沙箱内为 84/86——2 个 FAIL（`check-devtools.mjs` 内部 `execFileSync`、`check-resume-after-restart.mjs` 的 `spawn`）被 Windows DSH 文件沙箱的 piped stdio 子进程捕获禁令拦成「无输出」/ EPERM。已坐实：探针本体直跑输出正常、两条脱离沙箱单跑均绿、全量脱离沙箱 86/86 ⇒ **环境限制，非回归**，沙箱内不必修。
 - `tests/probe-*.mjs` 会真打网络，默认跳过。
 
 ### 5.3 反向验证纪律（`AGENTS.md` §2.4）
@@ -359,7 +359,7 @@ dev_uninject_plugin dsh-free-model-router
 | 5-6 | 设置页出现「免费模型路由」、列出 1 条路由、徽章正确 | 已验证（截图 `docs/assets/p0-router-panel.png`） |
 | 7-9 | 按钮可点且 API/落盘同步、不伪造额度数字、console 无错 | 已验证 |
 | 10-12 | 卸载后 fiber 消失 / 404、不删用户配置、重装完全恢复 | 已验证 |
-| 13 | 离线用例全绿 | 部分验证（82/84，2 条 spawn EPERM） |
+| 13 | 离线用例全绿 | **已验证（86/86，脱离沙箱，REAL_EXIT=0）**；沙箱内 84/86 的 2 条 FAIL 是 piped stdio 子进程捕获被沙箱拦截（`check-devtools` 的 `execFileSync`、`check-resume-after-restart` 的 `spawn`），非本次引入、非回归 |
 | 14 | `imageRequestTarget` 真实调用路径 | 未验证（只有单测） |
 | 15 | 官方 API provider / 跨供应商切换 / 真实额度 | 未验证（P1/P2） |
 | 16 | profile patch 残留清理 | 未验证（需用户手动跑脚本） |
@@ -370,11 +370,28 @@ dev_uninject_plugin dsh-free-model-router
 
 ### P1 —— 让路由真正生效（当前最重要）
 
-1. **官方 API provider**：新增走官方 API 的路由条目，provider id 与 `deepseek-web` 区分开，实现同一 `ProviderAdapter` 契约。
-2. **跨供应商自动切换**：多条 `enabled: true` 时按 `priority` 择优；当前路由报额度耗尽 / 401 类错误时切到下一条**不同 provider**；全部耗尽明确报错，不静默轮空。
-3. **额度真实数字**：实现 `checkQuota` / `noteUsage`（`src/usage.ts` 的 `UsageEntry` 是基础），把面板的「未接入官方接口」换成真数字，**有官方 quota API 才显示官方口径，否则继续标「本地估算」**。
-4. **多路由 priority 择优**：`Route.priority` 字段已存在但没人用。
-5. ⚠️ 跨 provider 切换时**重置会话上下文**：不同供应商不能复用 `parent_message_id`（基座 `page-session.ts` 的会话复用只在同 provider 内有效）。
+**已完成（2026-12-08，工作区未提交）**：
+
+- ✅ **跨供应商切换的核心管线**：`src/router-core.ts` 的 `createFailoverStream` +
+  `src/provider-adapter.ts` 的 `wrapDeepSeekAdapter(base, router?)` 接线已落地。
+  - 无 router / 路由 < 2 条 ⇒ 完全透传，`check-provider-adapter.mjs` 10/10 未破坏。
+  - 每次开流现取 `router.getState()`；首推 `(null, first)` 不算切换、不误清上下文。
+  - `src/index.ts` 注册处注入 `routerHooks`：`onProviderSwitch` 调 `resetContextChain()`
+    重置链式上下文（对应下面第 5 点的⚠️）。
+  - 单测：`check-router-core.mjs` 14/14、`check-provider-adapter-router.mjs` 7/7（含反向验证）。
+  - ✅ **第二个 provider（官方 DeepSeek API）已接入 `getHandle`**：`src/official-api.ts` 走官方原生
+    messages + SSE + function calling，apiKey 只从 `web-login/official-api.json` 读（不进代码/日志，
+    缺 key 抛 401 自动落网页版）；`check-bundle.mjs` 有 4 条守护断言防它退化成死代码。
+  - ⚠️ 但**端到端真机切换仍未验证**（主 provider 401/额度耗尽 → 自动切官方 → 上下文正确重置）；
+    完成度是「核心逻辑 + 接线 + 单测 + 产物守护」，不是「真机可用」。
+
+**未完成（接着做）**：
+
+1. **配置官方 API key（用户侧）**：代码已就位，但 key 要用户自己填到 `<DSH_HOME>/web-login/official-api.json`（`{"apiKey":"sk-...","model":"deepseek-chat"}`）。**绝不写进代码/日志**（沿用 `maskIdentifier` 底线）。没填 key 时官方 provider 抛 401 自动落网页版——不影响现有使用，但这条路由在填 key 前不会真出结果。
+2. **跨供应商自动切换的端到端验证**：现在已有真实备用 provider（官方 API）可切，实测「主 provider 401/额度耗尽 → 自动切到备用 → 上下文正确重置」，补一条真机或可信桩件的验收记录。
+3. **第二步：通义千问免费网页登录态**（用户 2026-12-08 拍板）：web 协议 + 登录态管理，独立大活；逆向难度取决于选哪家，通义已定。
+4. **额度真实数字**：实现 `checkQuota` / `noteUsage`（`src/usage.ts` 的 `UsageEntry` 是基础），把面板的「未接入官方接口」换成真数字，**有官方 quota API 才显示官方口径，否则继续标「本地估算」**。
+5. **多路由 priority 择优**：`Route.priority` 字段已存在但没人用。
 
 ### P2
 
@@ -386,7 +403,7 @@ dev_uninject_plugin dsh-free-model-router
 ```bash
 cd "E:/AI_Project/Deepseek Harness resource/19-dsh-free-model-router"
 node scripts/build.mjs
-node scripts/test-offline.mjs        # 期望 82/84，2 个 spawn EPERM
+node scripts/test-offline.mjs        # 脱离沙箱跑：86/86。沙箱内 84/86（check-devtools / check-resume 的子进程捕获被拦，环境限制非回归）
 node tests/check-bundle.mjs
 ```
 
@@ -403,7 +420,7 @@ node tests/check-bundle.mjs
 5. Node 里 spawn git/node 子进程 —— EPERM。
 6. 注释里写 `**/` —— 提前闭合块注释。
 7. 把额度数字编进面板 —— P0 没接官方 quota，编数字违反「如实口径」红线。
-8. 顺手去修 `check-devtools.mjs` / `check-resume-after-restart.mjs` 的 spawn EPERM —— 那是环境限制，不是回归。
+8. 顺手去修 `check-devtools.mjs` / `check-resume-after-restart.mjs` 的 spawn EPERM —— 那是沙箱拦 piped stdio 子进程捕获的环境限制，脱离沙箱两条都绿、全量 86/86，不是回归，别改测试代码。
 
 ---
 

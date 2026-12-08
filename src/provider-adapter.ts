@@ -11,6 +11,23 @@
  */
 
 import type { UsageEntry } from './usage.ts'
+import type { RoutesState } from './router-routes.ts'
+import type { ProviderHandle } from './router-core.ts'
+import { createFailoverStream } from './router-core.ts'
+
+/**
+ * 路由接线钩子（P1 Task 1）。
+ *
+ * 为什么是可选注入而不是在 wrapper 内部直接读盘：
+ *  - 不传时 wrapper 完全透传（check-provider-adapter 的既有断言不受影响）；
+ *  - getState 每次现取，避免模块加载时固化状态（AGENTS.md 2.3）；
+ *  - getHandle 由调用方提供，测试可注入假 provider，不依赖真实 Key。
+ */
+export interface RouterHooks {
+  getState(): RoutesState
+  getHandle(provider: string): ProviderHandle | null
+  onProviderSwitch?(from: string | null, to: string): void
+}
 
 export interface QuotaInfo {
   used: number
@@ -82,7 +99,7 @@ export interface DeepSeekStreamBase {
  * 在图片请求路径上会无条件调用 —— 缺了就是显式的 TypeError。所以这里补上宿主基类
  * 的默认语义（保持归一化后的尺寸与字节上限），base 将来自己实现了就优先用 base 的。
  */
-export function wrapDeepSeekAdapter(base: DeepSeekStreamBase): ProviderAdapter {
+export function wrapDeepSeekAdapter(base: DeepSeekStreamBase, router?: RouterHooks): ProviderAdapter {
   return {
     id: 'deepseek-web',
     label: 'DeepSeek Web',
@@ -120,7 +137,46 @@ export function wrapDeepSeekAdapter(base: DeepSeekStreamBase): ProviderAdapter {
       return base.resolveModel(provider, model)
     },
     prepareCall(provider: string, model: string, signal?: AbortSignal) {
-      return base.prepareCall(provider, model, signal)
+      const prepared = base.prepareCall(provider, model, signal)
+
+      // 无 router / 只有一条路由 ⇒ 完全透传。
+      // 这样 check-provider-adapter 的同步返回断言不受影响，单 provider 现状也不变。
+      // 关键：故障转移只在实际有多条路由时才启用——否则初次 (null, first) 回调
+      // 会让每次请求都误触发上层"跨 provider 重置上下文"，把链式上下文清掉。
+      if (!router) return prepared
+      const state = router.getState()
+      if (!state || !Array.isArray(state.routes) || state.routes.length < 2) return prepared
+
+      // 多路由：保留 prepared 的 model，只把 stream 换成带故障转移的版本。
+      const withFailover = (p: any) => {
+        if (!p || typeof p.stream !== 'function') return p
+        // 复用本次已准备好的 stream，避免对 deepseek-web 再调一次 base.prepareCall
+        // （节流记账 / 凭证准备这类副作用应只发生一次，且 resolved model 已在 p 里）。
+        const baseHandle: ProviderHandle = { prepareCall: async () => p }
+        return {
+          ...p,
+          stream: (options: any) =>
+            createFailoverStream(options, {
+              // 每次开流都现取路由表：面板可能在两次请求之间增删路由（AGENTS.md 2.3）。
+              state: router.getState(),
+              model,
+              signal,
+              // 注入的 handle 优先；deepseek-web 未被注入时回退到本次 prepared。
+              getHandle: (id) => router.getHandle(id) ?? (id === 'deepseek-web' ? baseHandle : null),
+              onProviderSwitch: (from, to) => {
+                // (null, first) 是"本轮首次发起"，不是切换 —— 不该触发上层重置上下文。
+                // 生产接线把此回调接到 resetContextChain，误报会把用户选的链式上下文清掉。
+                if (from !== null) router.onProviderSwitch?.(from, to)
+              },
+            }),
+        }
+      }
+
+      // 基座 prepareCall 返回 Promise（真实 adapter 如此），测试桩可能返回裸对象。
+      if (prepared && typeof (prepared as any).then === 'function') {
+        return Promise.resolve(prepared).then(withFailover)
+      }
+      return withFailover(prepared)
     },
   }
 }

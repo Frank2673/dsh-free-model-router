@@ -17,6 +17,11 @@ import { PROVIDER, createAdapter, describeAuth, MODEL_SPECS, type AdapterConfig 
 // 路由层抽象（Task 2 产出）：把基座适配器包成 ProviderAdapter 再注册给 ctx.llm。
 // 之前注册的是基座原始 adapter，wrapper 在产品里是死代码；Task 4 起真正挂载。
 import { wrapDeepSeekAdapter } from './provider-adapter.ts'
+// 路由表读取（P1 Task 1 接线）：host 侧每次开流现取，注入给 wrapper 做故障转移择优。
+import { loadRoutes } from './router-routes.ts'
+// 官方 DeepSeek API provider（P1 Task 5）：路由表里 provider='deepseek-official' 的路由走它。
+// 没配 key 时它读配置抛 401 ⇒ isFailoverError 认得 ⇒ 自动降级到下一家，不卡死会话。
+import { createOfficialApiHandle } from './official-api.ts'
 // 请求体读取 / JSON 响应（Task 4 抽出）：src/router-api.ts 也用同一套语义，
 // 放在独立模块是为了不让 router-api.ts 反向 import 本文件形成循环依赖。
 import { BodyError, readJsonBody, sendJson } from './http-body.ts'
@@ -868,7 +873,22 @@ export function apply(ctx: any, config: Config = {}): void {
   //  wrapper 必须提供 registry 会无条件下调的 imageRequestTarget —— 缺了它，
   //  图片请求路径会从"隐患未触发"变成显式的 `adapter.imageRequestTarget is not a function`
   //  （与 imageRequestPricing 同类的坑，基座已在注释里记过前者的代价）。
-  ctx.llm.registerAdapter([PROVIDER], wrapDeepSeekAdapter(adapter))
+  // P1 Task 1 接线：把路由表注入 wrapper。
+  //  - getState 现取 loadRoutes()：面板在两次请求间改路由表能即时生效；
+  //  - getHandle：deepseek-web 之外的 provider 按 id 分派，当前已接 deepseek-official；
+  //    未接的 provider 返回 null ⇒ wrapper 回退到本次 prepared 的基座 stream（保持原行为）。
+  //  - onProviderSwitch 仅在**跨 provider**时由 wrapper 触发（首推 (null,first) 已过滤），
+  //    接 resetContextChain：链式父消息不能跨供应商复用，切家必须从头建链。
+  const officialHandle = createOfficialApiHandle({ logger })
+  const routerHooks = {
+    getState: () => loadRoutes(),
+    getHandle: (provider: string) => (provider === 'deepseek-official' ? officialHandle : null),
+    onProviderSwitch: (_from: string | null, to: string) => {
+      resetContextChain()
+      logger.info?.(`free-model-router: 故障转移切到 provider "${to}"，已重置链式上下文`)
+    },
+  }
+  ctx.llm.registerAdapter([PROVIDER], wrapDeepSeekAdapter(adapter, routerHooks))
   logger.info?.(`deepseek-web: 已注册 provider "${PROVIDER}"（模型：${MODEL_SPECS.map((spec) => spec.id).join(', ')}）`)
 
   // 2) 路由 API（CC Switch 式路由管理）：独立前缀，与上面的基座 API 不冲突

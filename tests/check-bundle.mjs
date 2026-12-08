@@ -1365,6 +1365,20 @@ const checks = {
   '路由面板标题进了 client 产物（设置页里能看到；注释里的同名词不算）':
     /免费模型路由(?![A-Za-z0-9一-鿿])/.test(client),
 
+  // ── 第二个 provider：官方 API（P1 Task 5）─────────────────────────────
+  // 死代码守护：光有工厂定义不算接线成功 —— 必须确认 routerHooks.getHandle
+  // 真的把 deepseek-official 分派过去（删掉分派改回恒 null 时下面第 2 条会红）。
+  '官方 API 的 ProviderHandle 工厂进了 host 产物（createOfficialApiHandle）':
+    /\bcreateOfficialApiHandle\b/.test(host),
+
+  'getHandle 真的把 deepseek-official 分派给官方 handle（不是恒返回 null）':
+    /getHandle:\s*\((\w+)\)\s*=>\s*\1\s*===\s*["']deepseek-official["']/.test(host),
+
+  '官方 API 配置文件名进了 host 产物（注释里的不算，只认字符串字面量）':
+    /official-api\.json["']/.test(host),
+
+  '官方 API 端点进了 host 产物（api.deepseek.com）':
+    /api\.deepseek\.com["']/.test(host),
 }
 
 let failed = 0
