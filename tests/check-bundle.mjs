@@ -1365,20 +1365,100 @@ const checks = {
   '路由面板标题进了 client 产物（设置页里能看到；注释里的同名词不算）':
     /免费模型路由(?![A-Za-z0-9一-鿿])/.test(client),
 
-  // ── 第二个 provider：官方 API（P1 Task 5）─────────────────────────────
-  // 死代码守护：光有工厂定义不算接线成功 —— 必须确认 routerHooks.getHandle
-  // 真的把 deepseek-official 分派过去（删掉分派改回恒 null 时下面第 2 条会红）。
-  '官方 API 的 ProviderHandle 工厂进了 host 产物（createOfficialApiHandle）':
-    /\bcreateOfficialApiHandle\b/.test(host),
+  // ── provider 接线（P3 重构后：注册表驱动，不再是 if 链）──────────────────
+  //
+  // ⚠️ 这组断言在 P3 重构时全部重写过，原因值得记下来：
+  //   旧版检查的是「index.ts 的 getHandle 函数体里有没有 deepseek-official 这个字符串」，
+  //   以及「createOfficialApiHandle 这个函数名在不在产物里」。
+  //   重构后 index.ts 不再认识任何具体 provider，函数名也被 rollup 内联掉了 ——
+  //   **功能完全正常，5 条断言却全红**。
+  //   这就是"断言检查实现细节"的代价：它守的不是行为，是某一种写法。
+  //
+  //   所以现在改成检查**注册表的数据与装配函数**，那是这层的稳定契约：
+  //   具体厂商是数据（PROVIDERS 数组），装配是行为（buildApiHandles/createHandleResolver）。
+  //   加一家新 provider 只需往数组里加一条，这些断言一条都不用改。
+  '注册表装配函数进了 host 产物（buildApiHandles）':
+    /\bbuildApiHandles\b/.test(host),
 
-  'getHandle 真的把 deepseek-official 分派给官方 handle（不是恒返回 null）':
-    /getHandle:\s*\((\w+)\)\s*=>\s*\1\s*===\s*["']deepseek-official["']/.test(host),
+  '统一 handle 解析器进了 host 产物（createHandleResolver）':
+    /\bcreateHandleResolver\b/.test(host),
 
-  '官方 API 配置文件名进了 host 产物（注释里的不算，只认字符串字面量）':
-    /official-api\.json["']/.test(host),
+  'index.ts 不再持有具体 provider 的 if 分派（否则重构没落到位）':
+    // 反向验证：把 index.ts 改回 `if (provider === 'deepseek-official') return x`
+    // 且删掉 createHandleResolver 调用，这条会红。
+    !/getHandle:\s*\(provider[^)]*\)\s*=>\s*\{?[\s\S]{0,200}?===\s*["']deepseek-official["']/.test(host),
 
-  '官方 API 端点进了 host 产物（api.deepseek.com）':
-    /api\.deepseek\.com["']/.test(host),
+  '四家 API provider 的 id 都在产物里（数据驱动，加一家不用改断言的写法）':
+    ['ark-doubao', 'zai-glm', 'deepseek-official', 'kimi-coding'].every((id) =>
+      new RegExp(`["']${id}["']`).test(host),
+    ),
+
+  '每家的端点都在产物里（缺一家说明声明被漏掉了）':
+    // 只认"域名出现在产物里"，不假设它后面紧跟引号 —— 压缩后可能是模板串、
+    // 也可能与别的内容拼接。断言检查的是"这家端点有没有被打进产物"。
+    ['ark\\.cn-beijing\\.volces\\.com', 'open\\.bigmodel\\.cn', 'api\\.deepseek\\.com', 'api\\.moonshot\\.cn'].every(
+      (pattern) => new RegExp(pattern).test(host),
+    ),
+
+  'Kimi 的 thinkingSwitch 关闭状态进了产物（少了它真机会 400）':
+    // 产物里 caps 是对象字面量；这里只确认 Kimi 那段附近没有 thinkingSwitch:true。
+    !/kimi-coding[\s\S]{0,600}?thinkingSwitch:\s*true/.test(host),
+
+  // ── 网页版：显式开关 + 各自实现 ────────────────────────────────────────
+  '通义千问的 ProviderHandle 工厂进了 host 产物（createQwenWebHandle）':
+    /\bcreateQwenWebHandle\b/.test(host),
+
+  '网页版走统一登记表（buildWebHandles），不是 index.ts 里的散装开关':
+    /\bbuildWebHandles\b/.test(host),
+
+  '通义千问的开关变量仍在（DSH_WEB_QWEN_WEB，新名字）':
+    /DSH_WEB_QWEN_WEB/.test(host),
+
+  '旧开关 DSH_QWEN_WEB 仍被兼容（改名不让老用户静默失效）':
+    /DSH_QWEN_WEB/.test(host),
+
+  '通义千问配置文件进了 host 产物（qwen-web.json）':
+    /qwen-web\.json["']/.test(host),
+
+  '通义千问端点进了 host 产物（chat.qwen.ai）':
+    /chat\.qwen\.ai["']/.test(host),
+
+  // Kimi 网页版：注册进统一登记表（反向验证：删掉 web-providers 里的 Kimi 条目后重 build，这几条会红）
+  'Kimi 网页版注册进了登记表（DSH_WEB_KIMI_WEB 开关）':
+    /DSH_WEB_KIMI_WEB/.test(host),
+
+  'Kimi 网页版工厂进了 host 产物（createKimiWebHandle）':
+    /\bcreateKimiWebHandle\b/.test(host),
+
+  'Kimi 网页版 id 进了 host 产物（kimi-web）':
+    /["']kimi-web["']/.test(host),
+
+  // 智谱清言网页版：注册进统一登记表（反向验证：删掉 web-providers 里的智谱条目后重 build，这几条会红）
+  '智谱清言网页版注册进了登记表（DSH_WEB_ZHIPU_WEB 开关）':
+    /DSH_WEB_ZHIPU_WEB/.test(host),
+
+  '智谱清言网页版工厂进了 host 产物（createZhipuWebHandle）':
+    /\bcreateZhipuWebHandle\b/.test(host),
+
+  '智谱清言网页版 id 进了 host 产物（zhipu-web）':
+    /["']zhipu-web["']/.test(host),
+
+  '智谱签名盐值进了产物（x-sign 的原料，过期需换）':
+    /8a1317a7468aa3ad86e997d08f3f31cb/.test(host),
+
+  '智谱端点进了 host 产物（chatglm.cn）':
+    /chatglm\.cn/.test(host),
+
+  // ── 凭据链（P3 新增）─────────────────────────────────────────────────
+  '凭据解析链进了产物（createCredentialResolver）':
+    /\bcreateCredentialResolver\b/.test(host),
+
+  '凭据库路径是 .credentials.yaml（与已装插件同一套格式）':
+    /\.credentials\.yaml["']/.test(host),
+
+  '凭据解析用 mtime+size 失效，而不是"读一次就永久缓存"':
+    // 反向验证：把 `stamp` 改成常量字符串，这条会红（而测试文件那条也会红）。
+    /mtimeMs[\s\S]{0,80}?size/.test(host),
 }
 
 let failed = 0

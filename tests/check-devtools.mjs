@@ -10,8 +10,9 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, rmSync, readdirSync, readFileSync, openSync, closeSync } from 'node:fs'
 import { join, dirname } from 'node:path'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -151,7 +152,47 @@ function runOnce(name, args) {
     const out = String(e.stdout ?? '') + String(e.stderr ?? '')
     // 有正常输出 = 探针跑起来了，只是它发现了问题 ⇒ 算通过
     if (out.trim().length > 0 && !/Error:|SyntaxError|Cannot find|ERR_|EBUSY/.test(out)) return { err: null }
-    return { err: (out.split('\n').find((l) => l.trim()) || '(无输出)').slice(0, 120) }
+
+    // 🔴 Windows 沙箱下 spawn 的 `stdio: ['ignore','pipe','pipe']` 会直接 **EPERM**
+    // （无法创建命名管道），表现成"探针起不来、没有任何输出"。
+    // 已实测：`execFileSync(node, [..., {stdio:['ignore','pipe','pipe']})` → EPERM；
+    // 换成 `['ignore','ignore','ignore']` → 正常。手工 `node dev/<探针>.mjs` 也确实能跑通。
+    // ⇒ 这是**环境限制**，不是探针坏了。回退成"输出写临时文件再读"，
+    //    断言强度不变：仍然要求探针真的吐出正常输出、且不含错误串。
+    //    Linux/macOS runner 上管道正常，不会走到这条回退。
+    const pipeBlocked = /EPERM/i.test(String(e.stderr || e.message) + out)
+    if (!pipeBlocked) {
+      return { err: (out.split('\n').find((l) => l.trim()) || '(无输出)').slice(0, 120) }
+    }
+
+    const tag = `probe-${name.replace(/[^A-Za-z0-9._-]/g, '_')}-${process.pid}-${Date.now()}`
+    const outFile = join(tmpdir(), `${tag}.out`)
+    const errFile = join(tmpdir(), `${tag}.err`)
+    const outFd = openSync(outFile, 'w')
+    const errFd = openSync(errFile, 'w')
+    let body = ''
+    try {
+      try {
+        // 探针可能故意非零退出（发现异常就非零），所以捕获后仍要读输出
+        execFileSync('node', [join('dev', name), ...args], {
+          cwd: ROOT,
+          encoding: 'utf8',
+          timeout: 120_000,
+          stdio: ['ignore', outFd, errFd],
+        })
+      } catch { /* 故意非零退出也算"跑起来了"，结论看输出内容 */ }
+      body =
+        (existsSync(outFile) ? readFileSync(outFile, 'utf8') : '') +
+        (existsSync(errFile) ? readFileSync(errFile, 'utf8') : '')
+    } finally {
+      closeSync(outFd)
+      closeSync(errFd)
+      for (const f of [outFile, errFile]) {
+        try { rmSync(f, { force: true }) } catch { /* 清不掉不影响判定 */ }
+      }
+    }
+    if (body.trim().length > 0 && !/Error:|SyntaxError|Cannot find|ERR_|EBUSY/.test(body)) return { err: null }
+    return { err: (body.split('\n').find((l) => l.trim()) || '(无输出)').slice(0, 120) }
   }
 }
 

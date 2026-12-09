@@ -11,11 +11,11 @@
 | 问题 | 答案 |
 |---|---|
 | 这是什么 | DSH 插件，在基座 `dsh-deepseek-web-login` 之上做「CC Switch 式多供应商路由管理」的骨架 |
-| 现在到哪了 | **P0 完成 + P1 推进**：P0 能列出路由、手动选中/启停、面板可见可点、落盘原子写、卸载可回滚；P1 故障转移核心已接进适配器，**第二个 provider（官方 DeepSeek API）已落地并接进 `getHandle`**；但**端到端真机切换未验证、额度还没接真数字、第二步通义千问未开工** |
+| 现在到哪了 | **P0 完成 + P1 推进**：P0 能列出路由、手动选中/启停、面板可见可点、落盘原子写、卸载可回滚；P1 故障转移核心已接进适配器；**已有 5 家 provider**：基座 DeepSeek 网页版 + 官方 DeepSeek API + 豆包/通义/Kimi/智谱清言网页版（网页版统一登记表 `src/web-providers.ts`，全部默认关闭）；其中**智谱已在访客态真机跑通**（M1–M8，见 `_zhipu_research/evidence.md`），但**端到端真机切换仍未验证、额度还没接真数字、智谱登录态未验** |
 | 代码在哪 | `E:\AI_Project\Deepseek Harness resource\19-dsh-free-model-router`（下称 `REPO`） |
 | 工作树 | 干净（`git status --porcelain` 空），git 身份 `Frank2673 <Frank2673@users.noreply.github.com>` |
-| 怎么验证 | `node scripts/build.mjs` → `node scripts/test-offline.mjs`（**沙箱内 85/87，2 条 spawn EPERM 是环境限制；脱离沙箱全绿**）→ `node tests/check-bundle.mjs` |
-| 下一步做什么 | 读 §11「P1/P2 路线图」：官方 API provider 已接好，**下一步是第二步（通义千问免费网页登录态）**，以及**端到端真机切换验证**（主 provider 401 → 自动切官方 → 上下文重置） |
+| 怎么验证 | `node scripts/build.mjs` → `node scripts/test-offline.mjs`（**沙箱内 93/96，三个 FAIL 与改动零依赖：check-devtools 探针脚本不存在 / check-resume 沙箱 EPERM / check-web-stream 基线问题**）→ `node tests/check-bundle.mjs` |
+| 下一步做什么 | 读 §11「P1/P2 路线图」：**下一步是端到端真机切换验证**（主 provider 401 → 自动切官方 → 上下文重置）与**额度接真数字**；网页版还可继续加（协议见 §11.1–§11.3，新增一家只需加一条 `WEB_PROVIDERS` 记录） |
 | 最详细的交接记录 | 工作区 `handoff\HANDOFF.md`（232 行，含环境坑与 Hindsight 诊断）——本手册是它的「长期版」 |
 
 **一句话架构**：DSH agent → `ctx.llm` → `wrapDeepSeekAdapter`（基座适配器包一层）→ 基座 `deepseek-web` provider；旁边挂一条**独立**的 host API `/free-model-router/api/*` 和一个设置页 section，两者都读写 `~/.dsh/free-model-router/routes.json`。
@@ -95,6 +95,13 @@ REPO/
 | `src/router-routes.ts` | 路由表数据模型 + 读写。**原子写**：`writeFileSync(tmp)` → `renameSync(tmp, target)` | `Route` `:16`、`RoutesState` `:25`、`loadRoutes` `:107`、`saveRoutes` `:118`、`selectRoute` `:128`、`toggleRoute` `:136` |
 | `src/router-api.ts` | host API `registerRouterApi(ctx)`，前缀 `/free-model-router/api`，挂 `ctx.effect` | `ROUTER_API_PREFIX` `:21`、注册 `:43` |
 | `src/provider-adapter.ts` | `wrapDeepSeekAdapter(base)`：鸭子类型透传 + `imageRequestTarget` 兜底 | `ProviderAdapter` `:28`、`wrapDeepSeekAdapter` `:85` |
+| `src/provider-config.ts` | **API 类 provider 的配置读取公共层**：`ProviderConfigError`（带 status）、`readConfigJson`（缺文件/坏 JSON/顶层非对象都 401，且**不回显文件内容**）、`configBaseUrl`（尾部多个斜杠全去）、`readErrorDetail`（默认截断 500） | `ProviderConfigError` `:42`、`providerConfigPath` `:62`、`readConfigJson` `:72`、`configString` `:103`、`configBaseUrl` `:118`、`readErrorDetail` `:129` |
+| `src/openai-compat.ts` | **API 类 provider 的协议层 + handle 工厂**。差异只在参数里的，统一复用。新接一家 OpenAI-compatible 服务 = 写 `readXxxConfig()` + 三行错误类 + 填 `modelInfo`，协议与传输一行不写 | `toOpenAiMessages` `:87`、`buildOpenAiChatBody` `:151`、`parseOpenAiCompatSse` `:180`、`describeHttpFailure` `:302`、`createOpenAiCompatHandle` `:373` |
+| `src/official-api.ts` | 官方 DeepSeek API 的 `ProviderHandle`（**159 行，骨架全在 `openai-compat.ts`**）。apiKey 只从 `web-login/official-api.json` 读 | `createOfficialApiHandle` `:133` |
+| `src/qwen-web.ts` | 通义千问网页登录态的 `ProviderHandle`。**只换传输层，复用基座协议**（`serializePromptParts` + `ToolCallStreamFilter`）；默认不注册，需 `DSH_QWEN_WEB=1` | `QWEN_PROVIDER`、`createQwenWebHandle`、`buildQwenBody` |
+| `src/web-providers.ts` | **网页版 provider 统一登记表**（2026-12-09 起）。协议差异留在各自 `xxx-web.ts`，这里只回答"有哪些家 / 开没开 / 拿什么 handle"。开关一律 `DSH_WEB_<ID>`=1，**默认关闭**；旧名 `DSH_QWEN_WEB` 仍兼容。`deepseek-web` 刻意不登记（基座 adapter 直接提供，登记会出现同名歧义） | `WEB_CAPS` `:42`、`WebProviderSpec` `:51`、`WEB_PROVIDERS` `:72`、`LEGACY_SWITCH` `:132`、`buildWebHandles` `:145`、`describeWebProviders` `:163` |
+| `src/kimi-web.ts` | Kimi（www.kimi.com）网页登录态的 `ProviderHandle`（696 行）。**Connect RPC，不是 SSE**：二进制帧分块，正文在 `event.block.text.content`，正文/思考走 mask 分通道，累积方式 `op=set\|append`。无原生 tool calling | `KIMI_PROVIDER` `:—`、`KIMI_CHAT_PATH`、`normalizeKimiCookies`、`readKimiWebConfig`、`createKimiWebHandle` |
+| `src/zhipu-web.ts` | 智谱清言（chatglm.cn）网页登录态的 `ProviderHandle`（882 行）。**标准 SSE，但请求带签名**：`x-timestamp`/`x-nonce`/`x-sign` 三头，sign=MD5(ts+sep+nonce+sep+salt)，时间戳改倒数第二位做校验。正文在 `parts[].content[]`（`type:text` 正文 / `type:think` 思考，**载荷字段名是 `think` 不是 `text`**）。**帧形态是「增量分片 + 末尾两帧全量快照」混合**（真机 M3），去重靠 `mergeZhipuChannel` 七态合并，不是单条前缀规则 | `ZHIPU_PROVIDER` `:84`、`ZHIPU_CHAT_PATH` `:102`、`makeZhipuTimestamp` `:303`、`makeZhipuSign` `:327`、`buildZhipuHeaders` `:420`、`classifyZhipuStatus` `:466`、`extractZhipuText` `:488`、`mergeZhipuChannel` `:585`、`createZhipuWebHandle` `:765` |
 | `src/client/router-panel.ts` | 命令式 DOM 面板（React `useRef`+`useEffect`），自带幂等样式 | `ROUTER_API` `:18`、`ensureStyles` `:120`、`RouterPanel` `:149` |
 | `src/client/index.ts` | 设置页第二个 section 注册（id `free-model-router`，order 47） | import `:18`、注册 `:3686-3691` |
 | `src/index.ts` | 接线：`registerRouterApi(ctx)` + `wrapDeepSeekAdapter(adapter)`；re-export 两个符号 | import `:19/22/24`、re-export `:205`、注册 `:871/875` |
@@ -221,8 +228,11 @@ node tests/check-bundle.mjs     # 产物核对：关键改动有没有真的进 
   node tests/check-provider-adapter.mjs  # 10 项
   node tests/check-router-routes.mjs     # 12 项
   node tests/check-ui-copy.mjs           # 13 项
+  node tests/check-official-api.mjs      # 10 项
+  node tests/check-qwen-web.mjs          # 17 项
   node tests/check-bundle.mjs            # 产物核对
   ```
+- 新用例**不需要改任何清单**：`scripts/test-files.mjs` 的 `pickOfflineTests` 按 `/^check-.*\.mjs$/` 自动发现。失败行以 `x ` 开头是约定，`pickDiagnosis` 靠这个前缀挑病因。
 - 全量 `node scripts/test-offline.mjs`：**86/86，`REAL_EXIT=0`（脱离沙箱）**。沙箱内为 84/86——2 个 FAIL（`check-devtools.mjs` 内部 `execFileSync`、`check-resume-after-restart.mjs` 的 `spawn`）被 Windows DSH 文件沙箱的 piped stdio 子进程捕获禁令拦成「无输出」/ EPERM。已坐实：探针本体直跑输出正常、两条脱离沙箱单跑均绿、全量脱离沙箱 86/86 ⇒ **环境限制，非回归**，沙箱内不必修。
 - `tests/probe-*.mjs` 会真打网络，默认跳过。
 
@@ -359,7 +369,7 @@ dev_uninject_plugin dsh-free-model-router
 | 5-6 | 设置页出现「免费模型路由」、列出 1 条路由、徽章正确 | 已验证（截图 `docs/assets/p0-router-panel.png`） |
 | 7-9 | 按钮可点且 API/落盘同步、不伪造额度数字、console 无错 | 已验证 |
 | 10-12 | 卸载后 fiber 消失 / 404、不删用户配置、重装完全恢复 | 已验证 |
-| 13 | 离线用例全绿 | **已验证（86/86，脱离沙箱，REAL_EXIT=0）**；沙箱内 84/86 的 2 条 FAIL 是 piped stdio 子进程捕获被沙箱拦截（`check-devtools` 的 `execFileSync`、`check-resume-after-restart` 的 `spawn`），非本次引入、非回归 |
+| 13 | 离线用例全绿 | **P0 验收时已验证（86/86，脱离沙箱，REAL_EXIT=0）**；沙箱内 84/86 的 2 条 FAIL 是 piped stdio 子进程捕获被沙箱拦截（`check-devtools` 的 `execFileSync`、`check-resume-after-restart` 的 `spawn`），非本次引入、非回归。**当前（2026-12-09）沙箱内 93/96**，三个 FAIL 与本轮改动零依赖（`check-devtools` 另有根因：探针 `scripts/probe-json-leak.mjs` 根本不存在 → `MODULE_NOT_FOUND`） |
 | 14 | `imageRequestTarget` 真实调用路径 | 未验证（只有单测） |
 | 15 | 官方 API provider / 跨供应商切换 / 真实额度 | 未验证（P1/P2） |
 | 16 | profile patch 残留清理 | 未验证（需用户手动跑脚本） |
@@ -382,14 +392,30 @@ dev_uninject_plugin dsh-free-model-router
   - ✅ **第二个 provider（官方 DeepSeek API）已接入 `getHandle`**：`src/official-api.ts` 走官方原生
     messages + SSE + function calling，apiKey 只从 `web-login/official-api.json` 读（不进代码/日志，
     缺 key 抛 401 自动落网页版）；`check-bundle.mjs` 有 4 条守护断言防它退化成死代码。
-  - ⚠️ 但**端到端真机切换仍未验证**（主 provider 401/额度耗尽 → 自动切官方 → 上下文正确重置）；
+  - ✅ **第三个 provider（通义千问网页登录态）已接入 `getHandle`**：`src/qwen-web.ts`，
+    只换传输层、复用基座协议（`serializePromptParts` + `ToolCallStreamFilter`），
+    **默认不注册**（需 `DSH_QWEN_WEB=1`，合规闸门）；`check-qwen-web.mjs` 17/17，
+    `check-bundle.mjs` 有 5 条守护断言。详见 §11.1。
+  - ✅ **第四、五个 provider（Kimi / 智谱清言 网页登录态）已接入统一登记表**：
+    `src/web-providers.ts` 抽出 `WEB_PROVIDERS` 一张表，**新增一家只需加一条记录 + 一个 `xxx-web.ts`**，
+    不用改 `index.ts`。`check-kimi-web.mjs` 29/29、`check-zhipu-web.mjs` 64/64，
+    `check-bundle.mjs` 另有 9 条守护断言。详见 §11.2 / §11.3。  - ⚠️ 但**端到端真机切换仍未验证**（主 provider 401/额度耗尽 → 自动切官方 → 上下文正确重置）；
     完成度是「核心逻辑 + 接线 + 单测 + 产物守护」，不是「真机可用」。
+  - ✅ **智谱清言已在访客态真机跑过**（免登录自铸 JWT，2026-12-09）：证据 M1–M8 见
+    `_zhipu_research/evidence.md`。这一步把三处"源码级推断"升级成"已验证"——签名连接符（M1）、
+    访客 JWT 24 小时（M2）、帧形态（M3）、think 字段名（M4）、多轮归属（M5）、配额 10 条与限流文案（M6）、
+    无原生工具调用（M7）。**登录态仍未验**（本机无 `chatglm_refresh_token`）。
+    Kimi 与智谱都**不做会话续接**（刻意取舍，不是协议限制）。
+  - ✅ **API 接入已统一构建复用**：`src/openai-compat.ts`（协议层 + handle 工厂）+
+    `src/provider-config.ts`（配置读取公共层）。`official-api.ts` 从 400 行瘦到 154 行，
+    只剩"官方这一家长什么样"。**新接一家 OpenAI-compatible 服务不用写协议代码** ——
+    三步见 §11.0。网页端（`xxx-web.ts`）**不套**这个工厂，只共享 `ProviderHandle` 最小面。
 
 **未完成（接着做）**：
 
 1. **配置官方 API key（用户侧）**：代码已就位，但 key 要用户自己填到 `<DSH_HOME>/web-login/official-api.json`（`{"apiKey":"sk-...","model":"deepseek-chat"}`）。**绝不写进代码/日志**（沿用 `maskIdentifier` 底线）。没填 key 时官方 provider 抛 401 自动落网页版——不影响现有使用，但这条路由在填 key 前不会真出结果。
 2. **跨供应商自动切换的端到端验证**：现在已有真实备用 provider（官方 API）可切，实测「主 provider 401/额度耗尽 → 自动切到备用 → 上下文正确重置」，补一条真机或可信桩件的验收记录。
-3. **第二步：通义千问免费网页登录态**（用户 2026-12-08 拍板）：web 协议 + 登录态管理，独立大活；逆向难度取决于选哪家，通义已定。
+3. **通义的浏览器传输层**：见 §11.1 末段。当前只走 Node fetch，Baxia WAF 可能直接拦 TLS 指纹。
 4. **额度真实数字**：实现 `checkQuota` / `noteUsage`（`src/usage.ts` 的 `UsageEntry` 是基础），把面板的「未接入官方接口」换成真数字，**有官方 quota API 才显示官方口径，否则继续标「本地估算」**。
 5. **多路由 priority 择优**：`Route.priority` 字段已存在但没人用。
 
@@ -398,12 +424,166 @@ dev_uninject_plugin dsh-free-model-router
 6. `routes.json` 加 schema 版本号 + 迁移逻辑（当前 `normalizeRoutesState` 靠字段猜）。
 7. 面板的 provider 分组 / 搜索 / 排序（CC Switch 式体验的完整形态）。
 
+### 11.0 API 接入怎么"统一构建复用"（已完成，这是扩展的唯一入口）
+
+判据一句话（写在 `src/openai-compat.ts` 头部）：
+
+> **差异在协议以下的，分类构建；差异只在参数里的，统一复用。**
+
+- 网页端差异在传输层之下（hif 握手 / `chats/new` + WAF 令牌 / 无原生 function calling），
+  抄不过来 ⇒ 各自一个 `xxx-web.ts`。
+- API 端差异几乎全在配置里（端点 / key / 模型名 / 某字段下发与否），协议完全一致
+  ⇒ 一个 `openai-compat.ts`。
+
+**新接一家 OpenAI-compatible 服务，三步（不要复制 `official-api.ts` 整份代码）**：
+
+```ts
+// 1) 配置读取（约 20 行；用公共层的四个函数，别自己写 JSON.parse）
+const SPEC: ConfigFileSpec = { fileName: 'xxx-api.json', displayName: '某家 API', hint: '{"apiKey":"…"}' }
+export class XxxApiError extends ProviderConfigError {}       // 2) 三行，只为 instanceof
+export function readXxxConfig(): XxxConfig { /* readConfigJson + configString + configBaseUrl */ }
+
+// 3) 交给工厂，只填"这一家长什么样"
+export function createXxxHandle(deps = {}): ProviderHandle {
+  return createOpenAiCompatHandle<XxxConfig>({
+    provider: 'xxx-api', displayName: '某家 API',
+    readConfig: deps.readConfig ?? readXxxConfig,
+    errorClass: XxxApiError,
+    modelWhitelist: ['model-a', 'model-b'],
+    fetch: deps.fetch, logger: deps.logger,
+    modelInfo: { /* name / inputModalities / context / reasoning / ... */ },
+    // 家专有开关走 extra(config) => ({ ... })，不要改公共层
+  })
+}
+```
+
+然后 `src/index.ts` 的 `getHandle` 加一行分派、`tests/check-bundle.mjs` 加一条守护
+（工厂进了产物 + getHandle 认这个 provider），就完了。**协议、SSE 解析、错误包装一行都不用写。**
+
+**别踩的两个坑**：
+
+| 坑 | 后果 |
+|---|---|
+| `import type` 必须单独一行 | Node 直跑 `.ts` 时报 `does not provide an export named 'ConfigFileSpec'` —— 一行里混 `import { X, type Y }` 在**转译后**没问题，但测试是直跑源码 |
+| 工厂里 `globalThis.fetch` 必须**每次现取** | 模块加载时固化会让"加载后替换 fetch"的离线用例静默失效：请求真出网，而**没有任何断言会红**（AGENTS.md §2.3） |
+
+**反过来：网页端不要套这个工厂。** 通义的传输是「建会话 + 装人味头 + 自家 SSE 方言」，
+套进去只会得到一个要 `if` 旁路的空壳。网页端只共享 `router-core.ts` 的 `ProviderHandle` 最小面。
+
+### 11.1 通义千问 provider（`src/qwen-web.ts`，默认关闭）
+
+**开起来需要两件事**，缺一不可：
+
+```bash
+# 1) 环境变量（不设就根本不创建 handle，路由表里写了 qwen-web 也会被跳过）
+export DSH_QWEN_WEB=1        # Windows PowerShell: $env:DSH_QWEN_WEB = '1'
+
+# 2) 凭证文件：<DSH_HOME>/web-login/qwen-web.json
+#    {"cookie":"<完整 Cookie 头>","token":"<localStorage.userToken>","baseUrl":"https://chat.qwen.ai","model":"qwen3-max"}
+#    cookie 与 token 至少要有一条；baseUrl / model 可省（有缺省）
+```
+
+**为什么默认关**：chat.qwen.ai 用户协议明文禁止自动化接入。默认打开等于替用户做了
+"可能被封号"的决定；不给默认值，就不给"静默生效"的机会。这是合规判断，不是没做完。
+
+**三条设计决定（改之前先读，否则会重复踩）**：
+
+| 决定 | 理由 |
+|---|---|
+| 只换传输层，不换协议层 | 通义网页 API 没有原生 function calling。另造方言 = 再造一套解析器 + 残留清理 + "模型没照格式发"的抢救逻辑；基座已在 DSML 上踩过几十个坑。复用 `serializePromptParts` + `ToolCallStreamFilter`，上层完全无感 |
+| 不碰 `browser-transport.ts` | 它硬绑 DeepSeek 专属的 origin / `buildFreshHifScript` / `runPageSessionInstall`。改它 = 把 30+ 用例置于风险。改成可注入的 `deps.fetch` |
+| 思考通道与工具通道物理隔离 | 模型在 `phase:'think'` 里写出的 `LIDOW:{...}` 不是要执行的指令。混在一起会把思考里的示例命令当真跑。有专门用例守着（思考帧塞 `rm -rf /`，断言 tool-call 数为 0） |
+
+**故障转移契约**与 `official-api.ts` 一致：401/403/429 透传 status 可转移；额度类文案含「额度」；
+网络错误 `status=0` 不转移（可能只是断网）。
+
+**已知边界**：不做自动续写（服务端截断即结束）；群聊 / 联网搜索 / 深度思考开关不实现，只走普通对话。
+
+### 11.2 Kimi 网页版 provider（`src/kimi-web.ts`，默认关闭）
+
+**开起来需要两件事**，缺一不可：
+
+```bash
+# 1) 环境变量（不设就不创建 handle）
+export DSH_WEB_KIMI_WEB=1      # Windows PowerShell: $env:DSH_WEB_KIMI_WEB = '1'
+
+# 2) 凭证文件：<DSH_HOME>/web-login/kimi-web.json
+#    {"cookies":{"kimi-auth":"…"}} 或 {"cookie":"kimi-auth=…"}
+#    可选：baseUrl / model / scenario / deviceId / sessionId / userId
+```
+
+**为什么默认关**：网页版用登录态驱动 agent，会碰服务商风控；装完就默认生效＝替用户做了
+"可能被限流/封号"的决定。
+
+**三处坑**（写进文件头注释了，改之前先读）：
+
+| 坑 | 表现 |
+|---|---|
+| 传输**不是 SSE**，是 Connect RPC | 二进制帧分块，按 `Content-Type` 与帧头解析；拿 SSE 解析器去读会读到空 |
+| 正文在 `event.block.text.content` | 不在常见的 `delta.content`；思考走 **mask 分通道**，两条流要分开拼 |
+| 累积方式是 `op=set\|append` | `set` 是整段替换、`append` 是追加，不能一律按追加处理 |
+
+**多轮对话自己线性化**：Kimi 的请求体**没有** `messages` 字段，历史被压成一段文本。
+所以把基座的 `serializePromptParts` 结果整段塞进去，不是结构化多轮。
+
+**不做会话续接**：宁可多花 token，也不要偷偷污染用户的远端会话。
+
+### 11.3 智谱清言 网页版 provider（`src/zhipu-web.ts`，默认关闭）
+
+**开起来需要两件事**，缺一不可：
+
+```bash
+# 1) 环境变量
+export DSH_WEB_ZHIPU_WEB=1     # Windows PowerShell: $env:DSH_WEB_ZHIPU_WEB = '1'
+
+# 2) 凭证文件：<DSH_HOME>/web-login/zhipu-web.json
+#    {"cookies":{"chatglm_token":"…"},"deviceId":"…"}
+#    或 {"accessToken":"…","deviceId":"…","assistantId":"…","salt":"…"}
+#    可选：baseUrl / model / assistantId / signSalt / signSeparator / deviceId
+```
+
+**协议要点**（与 Kimi 完全不同，别混）：
+
+- 端点 `POST https://chatglm.cn/chatglm/backend-api/assistant/stream`，**标准 SSE**（`data:{json}` 帧 + `HEARTBEAT` 心跳要跳过）。
+- 认证 `Authorization: Bearer <JWT>` + `x-device-id`（= cookie `chatglm-deid`）。
+- **请求带签名**：`x-timestamp` / `x-nonce` / `x-sign`。
+  `x-sign = MD5("<modifiedTs><sep><nonce><sep><SALT>")`；
+  时间戳要**改倒数第二位**做校验位：`(各位数字和 - 倒数第二位) % 10`。
+- 正文在 `parts[].content[]`：`type:"text"` 是正文，`type:"think"` 是思考。
+  ⚠️ **思考链的载荷字段名是 `think`（字符串），不是 `text`** —— 写成 `text` 思考链会整段丢失。
+- ⚠️ **帧形态不是"每帧全量"**（真机 M3 实测）：是**增量分片 + 末尾两帧全量快照**混合。
+  真机 20 帧里，第 2–18 帧是分片（"杭州" / "是" / "浙江省"…），第 19、20 帧是全量快照。
+  照"每帧全量"实现会把正文弄坏，照"只吐增量"实现则会在末尾快照处丢一大段。
+
+**三个设计决定（改之前先读，否则会重复踩）**：
+
+| 决定 | 理由 |
+|---|---|
+| 签名盐值 + 连接符做成**配置项**（`signSalt` / `signSeparator`） | 站点换前端版本 ⇒ 盐值会变 ⇒ 用户改配置即可，不用等我们发版。写死一个等于把"过期"变成"必须改代码"。**真机已验**（M1）：`-` → 200，`+` → 400/40014，错签 400/40014，缺签 400/40001（两种错码不同 ⇒ 服务端确实在算签名，不是"压根不校验"） |
+| 正文去重用**七态合并**（`mergeZhipuChannel`），不用社区那份 `includes()` | 社区写法在新文本是旧文本**子串**时会吞字；真机帧形态又是混合的 ⇒ 单条规则（只吐增量 / 只比前缀）都会出错。合并器分七态：严格前缀延长 / 改写后延长 / 迟到短拷贝 / 语义相同另一渲染 / 纯追加 / 公共段之后补差 / 空帧；改写前文时**只补公共前缀之后的部分并记日志** —— 宁可少吐一截，也不要整段重复上屏 |
+| 限流**响应是裸 JSON，不是 SSE** | 访客配额耗尽时返回 `{"status":500,"message":"您已多次体验过对话, 请登录后继续使用"}`，**HTTP 仍是 200**。不专门识别就会被当成"模型突然不说话了"，router-core 也不会触发故障转移。实现里按文案分档成 429，且**额度判据必须排在鉴权判据前面** —— 这句文案同时含"多次/体验过"和"请登录"，先判谁决定返回 429 还是 401 |
+
+**真机状态（2026-12-09）**：**访客态已实调通过**（免登录自铸 JWT），证据 M1–M8 见
+`_zhipu_research/evidence.md`。已验：签名连接符与盐值仍有效（M1）、访客 JWT 24 小时（M2）、
+帧形态（M3）、think 字段名与按词分片（M4）、多轮历史由 `conversation_id` 服务端维持（M5）、
+访客配额 10 条（M6）、无原生 function calling（M7）。
+**仍未验**：登录态 refresh 流程与登录态额度（本机无 `chatglm_refresh_token`）。
+
+**不做会话续接**：同上，理由一致。真机已证明带 `conversation_id` 就有历史（M5），
+但续接会往用户远端账号写会话 —— 不做是取舍，不是协议做不到。
+
 ### 下个会话的标准开场
 
 ```bash
 cd "E:/AI_Project/Deepseek Harness resource/19-dsh-free-model-router"
 node scripts/build.mjs
-node scripts/test-offline.mjs        # 脱离沙箱跑：86/86。沙箱内 84/86（check-devtools / check-resume 的子进程捕获被拦，环境限制非回归）
+node scripts/test-offline.mjs        # 沙箱内 93/96。三个 FAIL 与改动零依赖：check-devtools（探针 scripts/probe-json-leak.mjs 根本不存在）、check-resume-after-restart（沙箱 EPERM）、check-web-stream（只 import src/web-stream.ts，其 mtime 早于本轮改动）
+node tests/check-provider-config.mjs #  9 项（配置读取公共层）
+node tests/check-openai-compat.mjs   # 22 项（协议层 + handle 工厂）
+node tests/check-official-api.mjs    # 11 项（官方 API handle）
+node tests/check-qwen-web.mjs        # 17 项（通义 provider 协议层）
+node tests/check-kimi-web.mjs        # 29 项（Kimi provider 协议层）
+node tests/check-zhipu-web.mjs       # 64 项（智谱 provider 协议层）
 node tests/check-bundle.mjs
 ```
 
@@ -420,7 +600,14 @@ node tests/check-bundle.mjs
 5. Node 里 spawn git/node 子进程 —— EPERM。
 6. 注释里写 `**/` —— 提前闭合块注释。
 7. 把额度数字编进面板 —— P0 没接官方 quota，编数字违反「如实口径」红线。
-8. 顺手去修 `check-devtools.mjs` / `check-resume-after-restart.mjs` 的 spawn EPERM —— 那是沙箱拦 piped stdio 子进程捕获的环境限制，脱离沙箱两条都绿、全量 86/86，不是回归，别改测试代码。
+8. 顺手去修 `check-devtools.mjs` / `check-resume-after-restart.mjs` 的 spawn EPERM —— 那是沙箱拦 piped stdio 子进程捕获的环境限制，脱离沙箱两条都绿，不是回归，别改测试代码。
+9. **node 套 node 的 `spawnSync` / `execFileSync` 拿不到子进程 stdout** —— 本沙箱拦 piped stdio 捕获。
+   写"反向验证"脚本时若用 node 起 node 子进程，会**看不见失败输出**，从而把"判据无效"和"判据生效"搞混
+   （实测踩过：第一版反向验证报"相关失败=0"，其实根本没抓到输出）。
+   **用 PowerShell 驱动**（`Copy-Item` 备份 → `[System.IO.File]::ReadAllText/WriteAllText` 改写 →
+   `& node $test 2>&1 | Out-String` 捕获 → 还原）就正常。
+10. **PowerShell 的 `Set-Location` 不影响 `[System.IO.File]` 静态调用** —— 它按进程当前工作目录解析相对路径，
+   不是 PowerShell 的当前目录。做备份/还原要用绝对路径 `Join-Path`。
 
 ---
 

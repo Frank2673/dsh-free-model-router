@@ -2,6 +2,235 @@
 
 本项目大致遵循语义化版本；日期为本地时间。
 
+## Unreleased — 2026-12-09（第四、五个 provider：Kimi 网页版 + 智谱清言网页版）
+
+这一轮把网页版 provider 从「两家」扩到「五家」（豆包 / 通义 / Kimi / 智谱 / 基座 DeepSeek），
+并把**网页版登记表**从散装开关抽成了 `src/web-providers.ts` 这张统一表。
+
+### 做了什么
+
+- 新增 `src/web-providers.ts`：网页版 provider 的**统一登记表**。
+  - 每家的协议差异留在各自的 `xxx-web.ts` 里，本文件只回答三件事：**有哪些家**、**开没开**、**拿什么 handle**。
+  - 开关统一是环境变量 `DSH_WEB_<ID 大写下划线>`，**默认关闭** —— 网页版用登录态驱动，会碰服务商风控，
+    不该"装完就默认生效"。旧的 `DSH_WQEN_WEB` 仍兼容（改名不能让老用户静默失效）。
+  - `deepseek-web` **刻意不登记**：它是本插件的主 provider，由基座 adapter 直接提供，
+    登记一份会出现"两个来源同名"的歧义。
+  - `buildWebHandles` 单家失败只记 warn 并跳过 —— 缺登录态是常态，不该让整个插件起不来。
+- 新增 `src/kimi-web.ts`（696 行）：Kimi（www.kimi.com）的 `ProviderHandle`。
+  **Connect RPC，不是 SSE** —— 二进制帧分块，字段是 `event.block.text.content`，
+  正文/思考走 mask 分通道，累积方式是 `op=set|append`。三处坑写进了文件头。
+- 新增 `src/zhipu-web.ts`（882 行）：智谱清言（chatglm.cn）的 `ProviderHandle`。
+  **标准 SSE，但请求带签名** —— `x-timestamp` / `x-nonce` / `x-sign` 三头，
+  `x-sign = MD5("<modifiedTs><sep><nonce><sep><SALT>")`，时间戳还要改倒数第二位做校验。
+  正文在 `parts[].content[]`（`type:"text"` 正文、`type:"think"` 思考），
+  但**不是"每帧全量"** —— 真机实测是**增量分片 + 末尾两帧全量快照**混合，去重规则按这个形态写。
+- 新增 `tests/check-kimi-web.mjs`（29 项）与 `tests/check-zhipu-web.mjs`（64 项）。
+- `tests/check-bundle.mjs` 新增 6 条智谱产物守护 + 3 条 Kimi 产物守护。
+
+### 智谱这一家值得单独说的三个决定
+
+| 决定 | 理由 |
+|---|---|
+| 签名盐值做成**配置项**（`signSalt` / `signSeparator`） | 主证据用 `-` 连接、另一个开源项目用 `+`，两者真机表现不同。写死一个就锁死了一旦过期就得改代码。站点换前端版本 ⇒ 盐值会变 ⇒ 用户自己改配置即可，不用等我们发版。**真机已验**（M1）：`-` → 200，`+` → 400/40014，错签 400/40014，缺签 400/40001（两种错码不同 ⇒ 服务端确实在算签名） |
+| 正文去重用**七态合并**，不用社区那份 `includes()` | 社区写法在新文本是旧文本**子串**时会吞字；而真机实测（M3）帧形态是**增量分片 + 末尾两帧全量快照**混合 —— 照"每帧全量"或"只吐增量"任一种单规则实现都会把正文弄坏。合并器按语义分七态：严格前缀延长 / 改写后延长 / 迟到短拷贝 / 语义相同另一渲染 / 纯追加 / 公共段之后补差 / 空帧，改写前文时**只补公共前缀之后的部分并记日志** —— 宁可少吐一截，也不要整段重复上屏 |
+| 限流**响应是裸 JSON，不是 SSE** | 智谱访客额度耗尽时返回 `{"status":500,"message":"您已多次体验过对话, 请登录后继续使用"}`，**HTTP 仍是 200**。不专门识别就会被当成"模型突然不说话了"，router-core 也不会触发故障转移。实现里按文案分档成 429，且**额度判据必须排在鉴权判据前面** —— 这句文案同时含"多次/体验过"和"请登录"，先判谁决定返回 429 还是 401 |
+
+### 验证（已跑，附结果）
+
+- `node tests/check-zhipu-web.mjs` → **64/64**，exit 0（新文件）
+- `node tests/check-kimi-web.mjs` → **29/29**，exit 0
+- `node tests/check-bundle.mjs` → `产物核对全部通过 ✅`（含 9 条新守护）
+- `node scripts/build.mjs` → exit 0，`lib/index.js` **753.7KB → 781.4KB**
+- `node scripts/test-offline.mjs` → **93/96**。3 个 FAIL 与本轮改动**零依赖**：
+  - `check-devtools.mjs`：13 项全是"探针起不来"，根因是 `scripts/probe-json-leak.mjs` **根本不存在**
+    （直接跑报 `MODULE_NOT_FOUND`）。
+  - `check-resume-after-restart.mjs`：沙箱 EPERM。
+  - `check-web-stream.mjs`：4 项失败，但它只 import `src/web-stream.ts`，该文件 mtime 早于本轮全部改动。
+- **真机实调（访客态，免登录）**：证据逐条落在 `_zhipu_research/evidence.md` 的 M1–M8。
+  这一步把三条"源码级推断"升级成了"已验证"：签名连接符（M1）、访客 JWT 24 小时（M2）、
+  帧形态（M3）、think 字段名（M4）、多轮归属（M5）、配额 10 条与限流文案（M6）、无原生工具调用（M7）。
+
+### 反向验证：四个变异全部变红
+
+智谱这套判据不是"写完就绿"，逐个改坏实现确认测试会红
+（脚本 `scripts/reverse-verify-zhipu.ps1`，日志 `.tmp/reverse-zhipu-2026-12-09.log`）：
+
+| 变异 | 变红的判据 |
+|---|---|
+| 额度/鉴权判断调换顺序 | `⭐ 限流文案同时含额度词和"登录"时，额度优先（真机 M6 逐字）` |
+| 「只吐增量」改成「整段重吐」 | `末尾全量快照不重复吐（真机 M3 第 19、20 帧）`、`真机 20 帧完整序列还原成一段正文`、`帧被切开也能拼回来`、`严格前缀延长只吐尾巴` |
+| think 分流只读 `text` | `type 分流 text 与 think（载荷字段名是 think，不是 text）`、`think 走独立通道`、`think 帧也按增量拼（真机 M4 按词分片）` |
+| 把智谱条目从登记表删掉 | `check-bundle.mjs` 五条产物守护全红（登记表/工厂/id/盐值/端点） |
+
+结论 `REVERSE_ALL_PASS: True`，每条变异都 `还原: True`，产物已重建回干净状态。
+
+> ⚠️ 一个环境坑：**node 套 node 的 `spawnSync` 在本沙箱里拿不到 stdout**（子进程输出捕获被拦），
+> 第一版反向验证脚本因此"看不见失败项"而误判成判据无效。改成 **PowerShell 驱动**后正常。
+> 同理 `execFileSync` 也一样。
+>
+> ⚠️ 另一个自伤坑：判定用的匹配串写错时，**判据其实已经红了**（输出里能看到 `x`），
+> 但匹配串没命中 → 脚本报"这条判据没红"。写完反向验证脚本后要**核对匹配串与用例名的逐字一致**。
+
+### ⚠️ 还没做到
+
+- **智谱只在访客态真机跑过，登录态没跑**。访客态已验 M1–M8（免登录、自铸 JWT），
+  但本机没有 `chatglm_refresh_token` ⇒ 登录态 refresh 流程、登录态额度仍是「存疑·未验证」。
+- Kimi 与智谱都**不做会话续接**：宁可多花 token，也不要偷偷污染用户的远端会话。
+  （智谱真机已证明带 `conversation_id` 就有历史，M5；不做续接是刻意的取舍，不是协议限制。）
+- 跨供应商真机端到端切换验收、额度真实数字，仍未做。
+
+## Unreleased — 2026-12-08（API 接入统一复用：抽公共层）
+
+用户这一轮的指令是一句话：「各网页版接入按照实际情况分类构建，API接入方式要统一构建复用」。
+落地时把它翻译成一条可执行的判据，写进了 `src/openai-compat.ts` 的文件头：
+
+> **差异在协议以下的，分类构建；差异只在参数里的，统一复用。**
+
+### 为什么是这条线
+
+- **网页端**（`deepseek-web` / `qwen-web`）的差异在传输层之下，是结构性的：DeepSeek 要 hif
+  私有握手 + 写 `userToken` 到页面；通义要先 `POST /chats/new` 拿 `chat_id`，还要 Baxia WAF
+  出的 `bx-ua` / `bx-umidtoken`。两家的凭证获取、会话建立、鉴权头生成方式完全不同，而且
+  都**没有原生 function calling**。抄不过来 ⇒ 各自一个 `xxx-web.ts`，只共享 `router-core`
+  的 `ProviderHandle` 最小面。
+- **API 端**的差异几乎全在配置里：端点、key、模型名、要不要下发某个字段。协议本身
+  （消息映射 / 工具映射 / SSE 分片累积 / usage 归一）完全一致 ⇒ 一个 `openai-compat.ts`，
+  新接一家只写配置不写协议代码。
+
+### 做了什么
+
+- 新增 `src/provider-config.ts`（约 160 行）：「读配置文件」这件事上，所有 provider 必须
+  一致、但又不能互相抄的三条行为。
+  - `ProviderConfigError`（带 `status`）：401 = 凭证不可用（值得换家）/ 0 = 本地非凭证问题
+    （不该换家，要暴露真 bug）。
+  - `readConfigJson` 把三种失败分报但都算 401：缺文件、坏 JSON、顶层非对象。
+    **坏 JSON 的文案绝不回显文件内容**（那是凭证）。
+  - `configBaseUrl` 的 `value.replace(/\/+$/, '')` —— 尾部多个斜杠全去掉。漏一个就 404，
+    而 404 既不 401 也不 429 ⇒ 不触发故障转移，用户只看到"请求失败"，查不出原因。
+  - `readErrorDetail(res, limit = 500)` —— 读失败返回空串；截断防网关把整个请求头回显进日志。
+- 新增 `src/openai-compat.ts`（约 430 行）：OpenAI-compatible 协议层 + handle 工厂。
+  纯转换部分（`blockText` / `toOpenAiTool` / `toOpenAiMessages` / `buildOpenAiChatBody` /
+  `parseOpenAiCompatSse`）把三个踩过的坑一次做对：
+  - assistant 的 `tool_calls[].arguments` **必须是字符串**，对象直塞会 400；
+  - 无工具调用的 assistant **不带** `tool_calls` 键（带空数组也会被某些网关拒）；
+  - **刻意不下发** `reasoningEffort` / `thinking` —— 官方 reasoner 固定思考、chat 不支持
+    该字段，带上就 400。
+  装配部分 `createOpenAiCompatHandle(spec)` 把 handle 骨架固化下来：`prepareCall` 内现读配置、
+  `doFetch` 内现取 `globalThis.fetch`（AGENTS.md 2.3）、网络错误包 `status=0`、HTTP 失败带
+  真实 status、SSE 解析失败也包成本家错误（不让裸 `Error` 冒到 harness 里没有 status）。
+  新接一家 = 写 `readXxxConfig()` + 三行错误类 + 填 `modelInfo`，协议与传输一行不写。
+- `src/official-api.ts` **400 行 → 159 行**，只剩"DeepSeek 官方这一家长什么样"。
+  `OfficialApiError` 作为 `ProviderConfigError` 的子类保留原名 —— 测试与宿主按
+  `instanceof` 判定，换成全新类会让那些判断**静默失效**（失败不报错，只是走错分支）。
+- `src/qwen-web.ts` 改用 `provider-config.ts` 的三个函数 + `readErrorDetail`，删掉本地
+  `errorDetail`。**但保留自己的必填判定**：`cookie` 与 `token` **任一**即可 —— 照抄官方的
+  "单字段非空"会把只填 cookie 的有效配置判成缺配置。它的传输层（建会话 + 人味头 + 自家 SSE
+  方言）**没有**套 API 工厂：套上去只会得到一个要 `if` 旁路的空壳。
+
+### 验证（已跑，附结果）
+
+- `node tests/check-provider-config.mjs` → **9/9** exit 0（新文件）
+- `node tests/check-openai-compat.mjs` → **22/22** exit 0（新文件）
+- `node tests/check-official-api.mjs` → **11/11** exit 0（重构后测试一行未改仍全过 = 行为等价；
+  第 11 条是本轮补的，见下）
+- `node tests/check-qwen-web.mjs` → **17/17** exit 0
+- `node tests/check-bundle.mjs` → `产物核对全部通过 ✅`
+- `node scripts/build.mjs` → exit 0，`lib/index.js` **683.9KB → 694.4KB**，
+  `client.js 171.1KB` 未变（只动 host 侧）
+- `node scripts/test-offline.mjs` → **88/90**，2 个 FAIL 仍是 `check-devtools.mjs` 与
+  `check-resume-after-restart.mjs`（沙箱 EPERM，两点坐实见上一节），且本轮新增 2 个测试文件
+  被自动发现后总数从 88 变成 90。
+
+### 反向验证：抓到一条"假绿灯"
+
+原本打算验证「工厂每次现取 `globalThis.fetch`」这条契约 —— **注入 bug 后仍然 10/10 全绿**。
+查下来是测试自身的问题：所有既有用例都显式传了 `deps.fetch`，所以 `?? globalThis.fetch`
+这条兜底分支**从未被执行过**。补了一条用例（先建 handle，此时 `globalThis.fetch` 是占位 A；
+再换成 B；断言 A 的调用数 = 0、B 的调用数 = 1），随后重做反向验证：
+把现取改成建 handle 时固化 → 从 11/11 变 10/11，红的正是新加那条。
+
+这条值得记下来：**"有反向验证" 不等于 "反向验证有效"**。如果被测分支根本没被走到，
+注入 bug 也不会红 —— 而它会以"测试全绿"的形式一直沉默下去。
+
+另外三组反向验证（本轮早些时候做的，都成立）：
+- `arguments` 从 `JSON.stringify` 改回直塞 → 红「assistant 的 tool_calls.arguments 必须是字符串」
+- 加一行 `if (options?.reasoningEffort) body.reasoningEffort = ...` → 红「不下发 reasoningEffort / thinking」
+- `replace(/\/+$/, '')` 改成 `replace(/\/$/, '')` → 红「尾部多个斜杠全部去掉」
+- `readErrorDetail` 去掉 `.slice(0, limit)` → 红「默认截断到 500 字符」
+
+### ⚠️ 还没做到
+
+- 本轮只做了"能复用"，**没有接新的 API 供应商**。下一个 OpenAI-compatible 服务按上面
+  三步接进来即可，但那条路径**尚未真机跑过**。
+- 通义的浏览器传输层仍未做（当前只走 Node fetch，Baxia WAF 可能拦 TLS 指纹）。
+- 跨供应商真机端到端切换验收、额度真实数字、`Route.priority` 择优，均未做。
+
+## Unreleased — 2026-12-08（第三个 provider：通义千问网页登录态）
+
+用户 2026-12-08 拍板的第二步。这一步的关键取舍不是"接哪家"，而是**不为第二个站点再写一套协议**。
+
+### 做了什么
+
+- 新增 `src/qwen-web.ts`：通义千问（chat.qwen.ai）的 `ProviderHandle`。三条设计决定：
+  - **只换传输层，不换协议层**。通义网页 API 没有原生 function calling（社区实现一律靠
+    `<tool_call>` 假标签做提示词注入）。为它另造方言就得再造一套解析器、一套残留清理、
+    一套"模型没照格式发"的抢救逻辑 —— 而基座已在 DSML 上踩过几十个坑。
+    因此 prompt 仍由 `serializePromptParts` 生成、回答仍由 `ToolCallStreamFilter` 解析，
+    模型看到的还是同一份 LIDOW 协议文本，上层完全无感。
+  - **不碰 `browser-transport.ts`**。那个模块硬绑了站点 origin、`buildFreshHifScript`
+    （DeepSeek 私有 hif 握手）、`runPageSessionInstall`；通义要的是另一套（Baxia WAF 的
+    bx-ua/bx-umidtoken 由页面 JS 自己出）。改它的收益是把两个站点揉进一个模块，
+    代价是把 30+ 用例一起置于风险。改成**可注入传输层** `deps.fetch`。
+  - **思考通道与工具通道物理隔离**：`phase==='think'/'thinking_summary'` 的帧一律只产出
+    `reasoning-delta`，不喂给工具解析器。否则模型在思考里写出的
+    `LIDOW:{"name":"bash","arguments":{"command":"rm -rf /"}}` 会被当成真的要执行。
+    这条有专门用例守着（思考帧里塞一条 rm -rf，断言 tool-call block-start 数为 0）。
+- 新增 `tests/check-qwen-web.mjs`（17 项）。自动发现规则是 `/^check-.*\.mjs$/`，
+  新文件无需登记进任何清单。覆盖：配置缺失 → 401 可转移且文案可操作；cookie/token 双通道；
+  `modelInfo` 契约；两步请求顺序（`chats/new` 拿 chat_id → `chat/completions`）；
+  SSE 正文/推理/usage/finish；工具调用分片累积；思考通道隔离；**残帧 flush**
+  （body 没有结尾 `\n\n` 也不丢内容）；401/403/429/500/网络错误的分档；额度文案；
+  fetch 注入反向验证；凭证不进日志与错误文案。
+- `src/index.ts`：`getHandle` 从单行三元改为语句块，分派 `deepseek-official` 与 `qwen-web`。
+  通义**默认不注册**，只有显式 `DSH_QWEN_WEB=1` 才建 handle —— 理由是合规，不是没做完：
+  chat.qwen.ai 用户协议明文禁止自动化接入，默认打开等于替用户做了被封号的决定。
+- `tests/check-bundle.mjs`：新增 5 条通义守护（工厂进产物、getHandle 分派、合规闸门、
+  配置文件名、端点）。**同时修掉一条脆弱断言**：原来那条把 `getHandle` 写死成
+  `(p) => p === 'deepseek-official'` 的单行箭头形态，我改成语句块后它当场变红，而实现是对的。
+  判据改成只看"getHandle 起点后 400 字符窗口里认不认这个 provider"，不管写成三元/if/switch。
+
+### 验证（已跑，附结果）
+
+- `node tests/check-qwen-web.mjs` → **17/17**，exit 0
+- `node tests/check-official-api.mjs` → 10/10；`node tests/check-smoke.mjs` → 8/8
+- `node scripts/build.mjs` → exit 0，`lib/index.js` **668.2KB → 683.9KB（+15.7KB）**，
+  证明新模块真进了产物（不是只有测试在跑）
+- `node tests/check-bundle.mjs` → 全绿，`产物核对全部通过 ✅`
+- `node scripts/test-offline.mjs` → **86/88**，2 个 FAIL 是 `check-devtools.mjs`
+  与 `check-resume-after-restart.mjs`。**已坐实是沙箱限制**：最小复现
+  `node -e "spawnSync(process.execPath,['-e','console.log(1)'],{stdio:['ignore','pipe','pipe']})"`
+  在没有插件的走查里也返回 `status=null error=EPERM`；且这两个文件不 import 任何本轮改动的模块
+  （`grep qwen|official-api` 为空）；历史记录里它们脱离沙箱单跑均绿。
+- 反向验证两次，都成立：把思考通道判断改成 `if (false)` → 2 项红；
+  把结尾 `flush()` 改成 `void filter.flush()` → 2 项红。
+- 产物守护的反向验证（改坏 `lib/index.js` 后跑，再还原）：
+  - 删掉 `if (provider === "qwen-web") return qwenHandle;` → 只有
+    `✗ getHandle 也把 qwen-web 分派给通义 handle` 一项红，其余仍绿
+  - 把 `process.env.DSH_QWEN_WEB === "1" ? createQwenWebHandle(...) : null`
+    改成无条件 `createQwenWebHandle(...)` → 只有
+    `✗ 通义千问默认**不**注册，必须显式 DSH_QWEN_WEB=1（合规闸门）` 一项红
+  ⇒ 两条断言各自只对一件事敏感，不是凑数的绿灯。
+
+### ⚠️ 还没做到（别误读成已可用）
+
+- **默认关闭，开箱即无此路由**。要用得自己设 `DSH_QWEN_WEB=1` 并填 `qwen-web.json`。
+  没填之前它连 handle 都不会创建，路由表里就算写了 `qwen-web` 也会被跳过（`getHandle` 返回 null）。
+- **只走 Node fetch，没接浏览器传输层**。Baxia WAF 在真实环境下可能直接拦 Node 的
+  TLS 指纹 —— 这条路径的实际可用性**未验证**。设计上已留好注入点（`deps.fetch`），
+  接页面上下文 fetch 是下一步，但那需要通义版的 profile / 站点 origin / WAF 令牌握手。
+- **真机端到端未验证**：没有真实 cookie/token，也没跑过一次完整对话 + 工具调用。
+- 不做自动续写、群聊、联网搜索、深度思考开关 —— 只走普通对话。
+
 ## Unreleased — 2026-12-08（第二个 provider：官方 DeepSeek API）
 
 用户拍板两件事：**先接官方 API**、**免费那家先做通义千问**（第二步，另起）；并明确

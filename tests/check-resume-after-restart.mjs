@@ -29,7 +29,7 @@ process.env.DSH_WEB_LOGIN_PROTOCOL_PRIME = 'off'
  * 🔴 反向验证：把 `restoreResumeState` 的函数体开头加 `if (1) return` ⇒ 本文件会红，
  *   且 `created > 0` / `parent=null` —— **正是用户现场看到的那两个现象**。已实测。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, existsSync, readFileSync, openSync, closeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -44,18 +44,41 @@ process.env.DSH_NO_BROWSER_TRANSPORT = '1'
  * 本机（Windows）`spawnSync` **一律返回 `EBUSY`**（连 `node -e "console.log(1)"` 都是），
  * `status=null` + `stdout` 空 ⇒ 用它写的任何用例都会"失败或全绿"，判据是假的。
  * 这是老熟人（记忆里有），这里必须绕开。
+ *
+ * 🔴 为什么 stdout/stderr 要用**文件描述符**而不是默认管道：
+ * Windows 沙箱下 spawn 的默认 `stdio:'pipe'` 会直接 **EPERM**（无法创建命名管道），
+ * 表现成"spawn 失败"，整条用例当场崩掉（实测 `spawn(node, [...])` 默认管道 → EPERM）。
+ * ⇒ 输出改写临时文件、把文件描述符喂给子进程。
+ *    **断言强度不变**：仍然要求读回子进程打印的那一行 JSON，并据此判定
+ *    "重启后不新建会话 + 这一轮带 parent_message_id"。
  */
 function runPhase(phase) {
   return new Promise((resolve, reject) => {
+    const tag = `resume-${phase}-${process.pid}-${Date.now()}`
+    const outFile = join(tmpdir(), `${tag}.out`)
+    const errFile = join(tmpdir(), `${tag}.err`)
+    const outFd = openSync(outFile, 'w')
+    const errFd = openSync(errFile, 'w')
     const child = spawn(process.execPath, [self], {
       env: { ...process.env, DSH_RESUME_PHASE: phase, DSH_RESUME_HOME: process.env.DSH_HOME },
+      stdio: ['ignore', outFd, errFd],
     })
-    let out = ''
-    let err = ''
-    child.stdout.on('data', (c) => (out += c))
-    child.stderr.on('data', (c) => (err += c))
-    child.on('error', (e) => reject(new Error(`阶段 ${phase} spawn 失败：${e.message}`)))
+    const cleanup = () => {
+      try { closeSync(outFd) } catch { /* 已关 */ }
+      try { closeSync(errFd) } catch { /* 已关 */ }
+      for (const f of [outFile, errFile]) {
+        try { rmSync(f, { force: true }) } catch { /* 清不掉不影响结论 */ }
+      }
+    }
+    child.on('error', (e) => {
+      cleanup()
+      reject(new Error(`阶段 ${phase} spawn 失败：${e.message}`))
+    })
     child.on('close', (code) => {
+      // 🔴 先读回输出，**再**清理临时文件（顺序反了会把刚写的输出删掉，读到空串）
+      const out = existsSync(outFile) ? readFileSync(outFile, 'utf8') : ''
+      const err = existsSync(errFile) ? readFileSync(errFile, 'utf8') : ''
+      cleanup()
       if (code !== 0) return reject(new Error(`阶段 ${phase} 退出码 ${code}：${err.slice(-600)}`))
       const line = out.trim().split('\n').pop()
       try {

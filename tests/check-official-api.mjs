@@ -319,8 +319,51 @@ test('反向验证：注入的 fetch 真被调用，且 apiKey 只进请求头�
   assert.equal(JSON.stringify(logs).includes(SECRET), false, 'key 绝不进日志')
 })
 
-async function runAll() {
-  for (const [name, fn] of queue) {
+/**
+ * ⭐ 反向验证（补）：`?? globalThis.fetch` 这条兜底路径。
+ *
+ * 上一版测试全都显式传了 deps.fetch，所以"工厂创建时把 fetch 固化下来"这个 bug
+ * 不会被任何断言抓住（注入 bug 后仍然 10/10 —— 实测过）。
+ * 这里改成：先建 handle（此时 globalThis.fetch 是占位 A）→ 再换成 B → 调用。
+ * 固化写法会用 A（sendBody 记录到 wrongCalls），现取写法用 B。
+ */
+test('反向验证：不注入 fetch 时，每次现取 globalThis.fetch（不在建 handle 时固化）', async () => {
+  const wrongCalls = []
+  const rightCalls = []
+  const originalFetch = globalThis.fetch
+  const frame = (text) => [
+    'data: ' + JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: 'stop' }] }) + '\n\n',
+    'data: [DONE]\n\n',
+  ]
+  try {
+    // A：建 handle 时可见的 fetch —— 固化写法会记住它。
+    globalThis.fetch = async (url, init) => {
+      wrongCalls.push([url, init])
+      return okRes(sseBody(frame('不该被用到')))
+    }
+    const handle = createOfficialApiHandle({ readConfig: () => goodConfig() })
+    const { stream } = await handle.prepareCall('deepseek-official', 'deepseek-chat')
+
+    // B：调用前替换。现取写法必须用这个。
+    globalThis.fetch = async (url, init) => {
+      rightCalls.push([url, init])
+      return okRes(sseBody(frame('现取的 fetch 生效')))
+    }
+
+    const chunks = await collect(stream({}))
+    assert.equal(wrongCalls.length, 0, '建 handle 之后替换的 fetch 必须生效（说明没有固化）')
+    assert.equal(rightCalls.length, 1, '应调用调用时刻的 globalThis.fetch')
+    const text = chunks
+      .filter((c) => c.type === 'text-delta')
+      .map((c) => c.text)
+      .join('')
+    assert.match(text, /现取的 fetch 生效/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+async function runAll() {  for (const [name, fn] of queue) {
     try {
       await fn()
       passed += 1

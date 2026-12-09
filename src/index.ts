@@ -21,7 +21,17 @@ import { wrapDeepSeekAdapter } from './provider-adapter.ts'
 import { loadRoutes } from './router-routes.ts'
 // 官方 DeepSeek API provider（P1 Task 5）：路由表里 provider='deepseek-official' 的路由走它。
 // 没配 key 时它读配置抛 401 ⇒ isFailoverError 认得 ⇒ 自动降级到下一家，不卡死会话。
-import { createOfficialApiHandle } from './official-api.ts'
+//
+// P3：具体厂商**不再在这里 import**。全部声明收敛到 provider-registry，
+// 网页版走 web-providers 的异步预构造。index.ts 只调 createHandleResolver ——
+// 它不认识任何具体 provider，所以"新接一家漏改一处 ⇒ 静默不可用"这个故障形态被消除了。
+import {
+  buildApiHandles,
+  createHandleResolver,
+  type HandleBuildReport,
+} from './provider-registry.ts'
+import { buildWebHandles, describeWebProviders } from './web-providers.ts'
+import { createCredentialResolver } from './credential-store.ts'
 // 请求体读取 / JSON 响应（Task 4 抽出）：src/router-api.ts 也用同一套语义，
 // 放在独立模块是为了不让 router-api.ts 反向 import 本文件形成循环依赖。
 import { BodyError, readJsonBody, sendJson } from './http-body.ts'
@@ -875,17 +885,64 @@ export function apply(ctx: any, config: Config = {}): void {
   //  （与 imageRequestPricing 同类的坑，基座已在注释里记过前者的代价）。
   // P1 Task 1 接线：把路由表注入 wrapper。
   //  - getState 现取 loadRoutes()：面板在两次请求间改路由表能即时生效；
-  //  - getHandle：deepseek-web 之外的 provider 按 id 分派，当前已接 deepseek-official；
+  //  - getHandle：deepseek-web 之外的 provider 按 id 分派，当前已接 deepseek-official 与 qwen-web；
   //    未接的 provider 返回 null ⇒ wrapper 回退到本次 prepared 的基座 stream（保持原行为）。
+  //    网页版各家统一从 `src/web-providers.ts` 的登记表批量进来（豆包/通义/Kimi/智谱），
+  //    开关没开的家根本不创建 handle —— 缺登录态是常态，不该让整个插件起不来。
   //  - onProviderSwitch 仅在**跨 provider**时由 wrapper 触发（首推 (null,first) 已过滤），
   //    接 resetContextChain：链式父消息不能跨供应商复用，切家必须从头建链。
-  const officialHandle = createOfficialApiHandle({ logger })
+  /**
+   * API 侧 handle **全部来自注册表**（`src/provider-registry.ts`）。
+   *
+   * 这里刻意不再出现任何具体厂商名 —— 接一家的改动落在注册表的一条声明上，
+   * 而不是这个 if 链。旧写法的代价是真实踩过的：每接一家要改 3 处
+   * （import / new handle / if 分支），漏一处的症状是**这家静默不可用且不报错**。
+   *
+   * `buildApiHandles` 单家失败只影响自己（返回 Map 里少一条），并记一条 warn；
+   * 所以某家 Key 过期不会拖垮其它家。
+   */
+  /**
+   * 凭据解析链。
+   *
+   * 顺序（见 src/credential-store.ts）：**宿主服务 > DSH 凭据库文件 > 环境变量**。
+   * 宿主服务目前没有稳定的注入点（`ctx.credentials` 的签名在 app.asar 里拿不到），
+   * 所以先只接后两环。这不是妥协 —— 后两环本身就足够让插件跑起来，
+   * 而且解析链的设计就是"接上宿主自然取得最高优先级"，将来补上时无需改这里。
+   */
+  const credentials = { resolve: createCredentialResolver({ env: process.env }) }
+
+  const { handles: apiHandles, reports: apiReports } = buildApiHandles({ logger, credentials })
+  for (const report of apiReports) {
+    if (report.ok) {
+      logger.info?.(`free-model-router: API provider "${report.id}" 就绪（model=${report.model ?? '?'}）`)
+    } else {
+      logger.info?.(`free-model-router: API provider "${report.id}" 未就绪 —— ${report.reason ?? '未知原因'}`)
+    }
+  }
+
+  /**
+   * 🔴 网页版（登录态）provider 的接入开关。
+   *
+   * 与 API 侧不同，网页版是**登录态驱动**：需要浏览器传输层、会碰到服务商风控、
+   * 且各家的用户协议对自动化的态度不一致（通义 chat.qwen.ai 明文禁止）。
+   * 所以网页版一律**显式开启**，不给"装上就静默在跑"的机会。
+   *
+   * 开关统一成 `DSH_WEB_<PROVIDER_ID 大写下划线>`，新增一家只要在
+   * `WEB_PROVIDER_SWITCHES` 里加一行映射，不再逐个写 process.env。
+   */
+  const webHandles = buildWebHandles({ logger, env: process.env })
+
+  /**
+   * 统一的 handle 解析：**注册表 + 网页版 + 基座**，优先级见 createHandleResolver。
+   * index.ts 从此不认识任何具体 provider。
+   */
+  const getHandle = createHandleResolver({ apiHandles, extraHandles: webHandles })
   const routerHooks = {
     getState: () => loadRoutes(),
-    getHandle: (provider: string) => (provider === 'deepseek-official' ? officialHandle : null),
-    onProviderSwitch: (_from: string | null, to: string) => {
+    getHandle,
+    onProviderSwitch: (from: string | null, to: string) => {
       resetContextChain()
-      logger.info?.(`free-model-router: 故障转移切到 provider "${to}"，已重置链式上下文`)
+      logger.info?.(`free-model-router: 故障转移 ${from ?? '(基座)'} → "${to}"，已重置链式上下文`)
     },
   }
   ctx.llm.registerAdapter([PROVIDER], wrapDeepSeekAdapter(adapter, routerHooks))

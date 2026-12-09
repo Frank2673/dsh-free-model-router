@@ -2119,6 +2119,21 @@ export function parseToolCallJson(json: string, toolParams?: ToolParamNames): To
     if (Array.isArray(args) && args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
       args = args[0]
     }
+    /**
+     * 🔴 2026-12-09：**`arguments` 包装形态也要按 schema 收窄**。
+     * 旧逻辑只在**扁平形态**（没有 arguments 包装键）里收窄，包装形态原样透出 ⇒
+     * 模型多带的幻觉键（实测 `{"name":"get_weather","arguments":{"city":"北京","hallucinated":"x"}}`）
+     * 会原样塞进 arguments，工具侧报 unexpected property（假失败 + 什么都没干）。
+     * 与扁平形态**同口径**：schema 未知时保持宽松，未知工具名也照常执行。
+     */
+    if (args && typeof args === 'object' && !Array.isArray(args)) {
+      const declared = toolParams?.get(name)
+      if (declared) {
+        const narrowed: Record<string, unknown> = {}
+        for (const key of Object.keys(args)) if (declared.has(key)) narrowed[key] = args[key]
+        args = narrowed
+      }
+    }
     if (typeof args === 'string') {
       // 已经是字符串：能解析就原样透出（DSH 的 arguments 语义是原始 JSON 串），否则包装
       const reparsed = parseJsonLenient(args)
@@ -2150,6 +2165,19 @@ function parseSalvagedToolCallJson(buffer: string, toolParams?: ToolParamNames):
   if (direct) return direct
   const balanced = extractBalancedJson(text)
   if (balanced && balanced.end < text.length) return parseToolCallJson(balanced.json, toolParams)
+  /**
+   * 🔴 2026-12-09：**只差外层收尾括号**的调用要救回来。
+   * `extractBalancedJson` 要求整体配平 ⇒ `{"name":"get_weather","arguments":{"city":"北京"}`
+   * （内层 arguments 自身已闭合，只是外层少一个 `}`）会被判"没配平"整块丢掉。
+   * 而这种形态是**可恢复**的：补上缺失的 `}` 就能解析，参数对象完整、不存在"半条命令"风险。
+   *
+   * ⚠️ 只补**一层**。补两层（`{"name":…,"arguments":{` ⇒ `{"name":…,"arguments":{}}`）
+   * 会把**参数没写完**的截断救成"参数为空"的完整调用 ⇒ 工具照跑、报 missing required property
+   * （假失败 + 什么都没干，正是 2026-11-04 那条注释要防的）。宁可不救。
+   * 判据只有一条：**补完必须真的解析成调用**，否则返回 null（走"当正文吐出"的兜底）。
+   */
+  const salvaged = parseToolCallJson(`${text.trimEnd()}}`, toolParams)
+  if (salvaged) return salvaged
   return null
 }
 
@@ -3079,6 +3107,26 @@ export class ToolCallStreamFilter {
         const holdFrom = partialDo.index + (partialDo[0].startsWith('\n') ? 1 : 0)
         out.text += this.pending.slice(0, holdFrom)
         this.pending = this.pending.slice(holdFrom)
+        return
+      }
+      /**
+       * 🔴 2026-12-09：**逐行放行**（把"按行处理"从设计口径落成实现）。
+       *
+       * 这一层的设计口径一直是"按行处理"：**以换行结束的完整行当场吐出**，
+       * 没有换行的尾巴继续扣在 pending 里（由 HOLD_BACK / finish 兜底）。
+       * 但旧实现只做了"扣住"，没做"放行" ⇒ 每一段正文都要等到 finish() 才出现，
+       * 长回答在流式场景里等于整段不可见（用户看到的是"卡住不动"）。
+       *
+       * ⚠️ 只放行**最后一个 `\n` 之前的完整行**，尾巴必须留在 pending：
+       *    半截标记（`DO` / `{"tool` / `<invoke`）一旦被切进正文，后面补上也拼不回标记
+       *    （`check-auto-continue` / `check-tools-section` 守着这类形状）。
+       *    行首标记（`DO_MARKER_RE` / `BARE_CALL_RE` 都要求 `(^|\n)` 起头）不会被这一刀切断；
+       *    行中标记（`{"tool_calls":` / XML 标签）的半截本来就在尾巴里，不受影响。
+       */
+      const lineEnd = this.pending.lastIndexOf('\n')
+      if (lineEnd >= 0) {
+        out.text += this.pending.slice(0, lineEnd + 1)
+        this.pending = this.pending.slice(lineEnd + 1)
         return
       }
       if (this.pending.length <= HOLD_BACK_CHARS) return
