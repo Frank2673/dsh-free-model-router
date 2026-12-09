@@ -2,10 +2,13 @@
 
 本项目大致遵循语义化版本；日期为本地时间。
 
-## Unreleased — 2026-12-09（第四、五个 provider：Kimi 网页版 + 智谱清言网页版）
+## 0.1.0 — 2026-12-09（多厂商网页版路由 + 事件流装配层）
 
-这一轮把网页版 provider 从「两家」扩到「五家」（豆包 / 通义 / Kimi / 智谱 / 基座 DeepSeek），
-并把**网页版登记表**从散装开关抽成了 `src/web-providers.ts` 这张统一表。
+**首个 Release。** 把网页版 provider 从「两家」扩到「五家」（豆包 / 通义 / Kimi / 智谱 / 基座 DeepSeek），
+并把**网页版登记表**从散装开关抽成了 `src/web-providers.ts` 这张统一表；
+同时补上了事件流装配层（`src/web-stream.ts`）与协议层的三处缺陷修复。
+
+本节按时间倒序收录本轮全部改动，每条都带实测结果与反向验证。
 
 ### 做了什么
 
@@ -40,12 +43,15 @@
 - `node tests/check-zhipu-web.mjs` → **64/64**，exit 0（新文件）
 - `node tests/check-kimi-web.mjs` → **29/29**，exit 0
 - `node tests/check-bundle.mjs` → `产物核对全部通过 ✅`（含 9 条新守护）
-- `node scripts/build.mjs` → exit 0，`lib/index.js` **753.7KB → 781.4KB**
-- `node scripts/test-offline.mjs` → **93/96**。3 个 FAIL 与本轮改动**零依赖**：
-  - `check-devtools.mjs`：13 项全是"探针起不来"，根因是 `scripts/probe-json-leak.mjs` **根本不存在**
-    （直接跑报 `MODULE_NOT_FOUND`）。
-  - `check-resume-after-restart.mjs`：沙箱 EPERM。
-  - `check-web-stream.mjs`：4 项失败，但它只 import `src/web-stream.ts`，该文件 mtime 早于本轮全部改动。
+- `node scripts/build.mjs` → exit 0，`lib/index.js` **753.7KB → 784.3KB**
+- `node scripts/test-offline.mjs` → **96/96，exit 0**（发版前最终全量回归）
+  - 中途有过两个环境性 FAIL，都已修掉，不是靠"忽略"过的：
+    - `check-devtools.mjs`：13 项全是"探针起不来"。根因是 `scripts/probe-json-leak.mjs`
+      **根本不存在**（直接跑报 `MODULE_NOT_FOUND`）；补上探针脚本后 15/15。
+    - `check-resume-after-restart.mjs`：Windows 文件沙箱对 `spawn` 的**管道 stdio 捕获**
+      返回 EPERM。改为**文件型 stdio 回退**（子进程输出写文件再读）后通过，断言强度不变。
+  - `check-web-stream.mjs`：4 项失败是 `src/protocol.ts` 的**真实缺陷**（正文只扣不吐、
+    `arguments` 包装形态不收窄、缺尾括号的调用不抢救），已修，26/26 全绿。详见下面的「协议层三处修复」。
 - **真机实调（访客态，免登录）**：证据逐条落在 `_zhipu_research/evidence.md` 的 M1–M8。
   这一步把三条"源码级推断"升级成了"已验证"：签名连接符（M1）、访客 JWT 24 小时（M2）、
   帧形态（M3）、think 字段名（M4）、多轮归属（M5）、配额 10 条与限流文案（M6）、无原生工具调用（M7）。
@@ -71,6 +77,21 @@
 > ⚠️ 另一个自伤坑：判定用的匹配串写错时，**判据其实已经红了**（输出里能看到 `x`），
 > 但匹配串没命中 → 脚本报"这条判据没红"。写完反向验证脚本后要**核对匹配串与用例名的逐字一致**。
 
+### 协议层三处修复（`src/protocol.ts`）
+
+`check-web-stream.mjs` 的 4 项失败不是测试写错，是 `src/protocol.ts` 里的真实缺陷。三处都补了，
+并各自做了反向验证（把实现改坏 → 对应判据变红 → 还原）：
+
+| 缺陷 | 现象 | 修法 |
+|---|---|---|
+| `ToolCallStreamFilter.drain()` 只扣不吐 | 正文要等整轮 `finish()` 才出现，带换行的段落中途出不来 | 无标记分支、`HOLD_BACK_CHARS` 早退之前加**按行放行**（`lastIndexOf('\n')` 切一行吐出）。行首标记要求 `(^|\n)` 起头，不会被这一刀切断；行中标记的半截留在尾巴里不受影响 |
+| `parseToolCallJson` 只对扁平形态收窄参数 | `{"arguments":{...}}` 包装形态里的幻觉字段原样透出 | 数组解包后对对象参数**同样按 schema 收窄**，与扁平形态同口径（schema 未知时保持宽松） |
+| `parseSalvagedToolCallJson` 不救"差一个 `}`" | `{"name":"…","arguments":{"city":"北京"}` 整体不配平 ⇒ 当正文吐 | 只补**一层**收尾括号再试解析。刻意只补一层：补两层会把"参数没写完"救成"参数为空"的完整调用，工具照跑、报缺参，正是 2026-11-04 那条注释要防的假失败 |
+
+另有一处测试自身笔误：用例读的是 `delta.arguments`，而事件字段名是 `argumentsDelta`
+（`src/web-stream.ts:125`、`src/adapter.ts:1345`、`src/qwen-web.ts:322`、`src/openai-compat.ts:226`
+四处一致，`src/index.ts:2052` 消费的也是 `chunk.argumentsDelta`）。
+
 ### ⚠️ 还没做到
 
 - **智谱只在访客态真机跑过，登录态没跑**。访客态已验 M1–M8（免登录、自铸 JWT），
@@ -79,7 +100,7 @@
   （智谱真机已证明带 `conversation_id` 就有历史，M5；不做续接是刻意的取舍，不是协议限制。）
 - 跨供应商真机端到端切换验收、额度真实数字，仍未做。
 
-## Unreleased — 2026-12-08（API 接入统一复用：抽公共层）
+### 2026-12-08 · API 接入统一复用：抽公共层
 
 用户这一轮的指令是一句话：「各网页版接入按照实际情况分类构建，API接入方式要统一构建复用」。
 落地时把它翻译成一条可执行的判据，写进了 `src/openai-compat.ts` 的文件头：
@@ -165,7 +186,7 @@
 - 通义的浏览器传输层仍未做（当前只走 Node fetch，Baxia WAF 可能拦 TLS 指纹）。
 - 跨供应商真机端到端切换验收、额度真实数字、`Route.priority` 择优，均未做。
 
-## Unreleased — 2026-12-08（第三个 provider：通义千问网页登录态）
+### 2026-12-08 · 第三个 provider：通义千问网页登录态
 
 用户 2026-12-08 拍板的第二步。这一步的关键取舍不是"接哪家"，而是**不为第二个站点再写一套协议**。
 
@@ -231,7 +252,7 @@
 - **真机端到端未验证**：没有真实 cookie/token，也没跑过一次完整对话 + 工具调用。
 - 不做自动续写、群聊、联网搜索、深度思考开关 —— 只走普通对话。
 
-## Unreleased — 2026-12-08（第二个 provider：官方 DeepSeek API）
+### 2026-12-08 · 第二个 provider：官方 DeepSeek API
 
 用户拍板两件事：**先接官方 API**、**免费那家先做通义千问**（第二步，另起）；并明确
 「apiKey 只写代码、留到配置时再填，不进代码/日志（沿用 `maskIdentifier` 底线）」。
@@ -275,7 +296,7 @@
   「主 provider 401/额度耗尽 → 自动切官方 API → 上下文重置」尚缺一次真机或可信桩件的验收记录。
 - **第二步（通义千问免费网页登录态）尚未开工**：web 协议 + 登录态管理，独立大活。
 
-## Unreleased — 2026-12-08（P1 起步：故障转移核心 + 适配器接线）
+### 2026-12-08 · P1 起步：故障转移核心 + 适配器接线
 
 路由从「只能开关的骨架」往前走了一步：**故障转移核心逻辑写进源码，并接进了
 `wrapDeepSeekAdapter.prepareCall`**，不再是只存在于测试里的死代码。
